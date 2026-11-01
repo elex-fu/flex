@@ -25,6 +25,8 @@ export type SessionNativeHandle = z.infer<typeof SessionNativeHandleSchema>;
 export const SessionTargetV2Schema = z.strictObject({ sessionId: CatalogId });
 export const CreateSessionV2Schema = z.strictObject({
   workspaceId: CatalogId, providerInstanceId: CatalogId, title: z.string().max(256).default("Untitled session"),
+  /** T3 resume: continue the native conversation of this source Session (same workspace/Provider instance) before the first Turn. */
+  adoptNativeFrom: CatalogId.optional(),
 });
 export const RenameSessionV2Schema = z.strictObject({ sessionId: CatalogId, expectedRevision: z.number().int().nonnegative(), title: z.string().max(256) });
 export const ChangeSessionStatusV2Schema = z.strictObject({ sessionId: CatalogId, expectedRevision: z.number().int().nonnegative() });

@@ -141,6 +141,36 @@ describe("production Host catalog binding", () => {
         expect(f.host.capabilities()).toContain(SESSION_CATALOG_CAPABILITY);
         expect(JSON.stringify(await f.rpc("session.getSnapshot", { sessionId: second.session.sessionId }))).not.toContain(f.providerRoot);
     });
+    it("adopts the source Session's native conversation into a new Session (T3 resume)", async () => {
+        const f = await fixture();
+        const source = f.host.legacySessionId;
+        // Seed the legacy Session with a native binding as a bound native Turn would.
+        f.host.catalog.setNativeHandle(source, { v: 1, provider: "claude", providerInstanceId: "instance-claude", workspaceId: "workspace-one", nativeSessionId: "native-conversation-1", provenance: "native" });        const adopted = CatalogMutationResponseSchema.parse(await f.rpc("session.createNew", { workspaceId: "workspace-one", providerInstanceId: "instance-claude", title: "adopt-native", adoptNativeFrom: source }, "adopt-native"));
+        // The adopted Session carries the source's native conversation before its first Turn.
+        expect(f.host.catalog.session(adopted.session.sessionId)?.nativeHandle).toMatchObject({ nativeSessionId: "native-conversation-1", provider: "claude" });
+        expect(f.store.db.prepare("SELECT provider_session_id FROM sessions WHERE id=?").get(adopted.session.sessionId)).toEqual({ provider_session_id: "native-conversation-1" });
+        expect(f.runtimeFactory).not.toHaveBeenCalled();
+        // Adoption scopes: the source must live in the same workspace and Provider instance.
+        await expect(f.rpc("session.createNew", { workspaceId: "workspace-one", providerInstanceId: "instance-codex", title: "wrong-provider", adoptNativeFrom: source }, "adopt-wrong-provider"))
+            .rejects.toMatchObject({ code: "NATIVE_ADOPT_SCOPE_MISMATCH" });
+        // The source must own a native conversation.
+        const bare = await f.create("bare-source", "codex");
+        await expect(f.rpc("session.createNew", { workspaceId: "workspace-one", providerInstanceId: "instance-codex", title: "no-handle", adoptNativeFrom: bare.session.sessionId }, "adopt-no-handle"))
+            .rejects.toMatchObject({ code: "NATIVE_ADOPT_SOURCE_UNAVAILABLE" });
+        // The source must be settled: an active Turn blocks the handoff.
+        f.store.db.prepare("UPDATE sessions SET activity_state='running' WHERE id=?").run(source);
+        await expect(f.rpc("session.createNew", { workspaceId: "workspace-one", providerInstanceId: "instance-claude", title: "busy-source", adoptNativeFrom: source }, "adopt-busy"))
+            .rejects.toMatchObject({ code: "SESSION_BUSY" });
+        f.store.db.prepare("UPDATE sessions SET activity_state='idle' WHERE id=?").run(source);
+        // The actor must hold read access to the concrete source Session: a foreign-Host device is rejected before the adoption runs.
+        await expect(f.rpc("session.createNew", { workspaceId: "workspace-one", providerInstanceId: "instance-claude", title: "foreign-blocked", adoptNativeFrom: source }, "adopt-foreign", f.context("foreign-host")))
+            .rejects.toMatchObject({ code: "DEVICE_REVOKED" });
+        // Replaying the same command reuses the adopted Session — one adoption, no second resource.
+        const replay = CatalogMutationResponseSchema.parse(await f.rpc("session.createNew", { workspaceId: "workspace-one", providerInstanceId: "instance-claude", title: "adopt-native", adoptNativeFrom: source }, "adopt-native"));
+        expect(replay.session.sessionId).toBe(adopted.session.sessionId);
+        // The legacy default, the adopted Session and the bare-source Session: exactly three, no fourth from the replay.
+        expect(f.host.catalog.sessions({ workspaceId: "workspace-one" })).toHaveLength(3);
+    });
     it("fails closed on missing capability, concrete grants, wrong Host, revoked and insufficient actors", async () => {
         const f = await fixture();
         const id = f.host.legacySessionId;

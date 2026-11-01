@@ -131,10 +131,12 @@ export class CatalogStore {
   setNativeHandle(id: string, handle: SessionNativeHandle): void {
     this.store.assertWriterOwner(); const session = this.requireSession(id); const parsed = SessionNativeHandleSchema.parse(handle);
     if (parsed.provider !== session.provider || parsed.workspaceId !== session.workspaceId || parsed.providerInstanceId !== session.providerInstanceId) throw new CatalogError("NATIVE_HANDLE_SCOPE_MISMATCH");
-    this.db.transaction(() => {
-      this.db.prepare("UPDATE session_catalog SET native_handle_json=? WHERE session_id=?").run(JSON.stringify(parsed),id);
-      this.db.prepare("UPDATE sessions SET provider_session_id=? WHERE id=?").run(parsed.nativeSessionId,id);
-    })();
+    this.db.transaction(() => this.setNativeHandleUnchecked(id, parsed))();
+  }
+  /** Assumes the handle already passed scope validation; joins an outer transaction. */
+  private setNativeHandleUnchecked(id: string, parsed: SessionNativeHandle): void {
+    this.db.prepare("UPDATE session_catalog SET native_handle_json=? WHERE session_id=?").run(JSON.stringify(parsed),id);
+    this.db.prepare("UPDATE sessions SET provider_session_id=? WHERE id=?").run(parsed.nativeSessionId,id);
   }
   assertIdle(id: string): void {
     const session = this.requireSession(id);
@@ -169,18 +171,31 @@ export class CatalogStore {
     if (!response || response.sessionId !== receipt.targetSessionId) throw new CatalogError("COMMAND_RECEIPT_INVALID");
     return {summary:response,events:[],reused:true};
   }
-  create(command: CatalogCommand, input: {workspaceId:string;providerInstanceId:string;title:string}, context: {workspace:WorkspaceRecord;provider:ProviderInstanceRecord}): CatalogCommit {
+  create(command: CatalogCommand, input: {workspaceId:string;providerInstanceId:string;title:string;adoptNativeFrom?:string|undefined}, context: {workspace:WorkspaceRecord;provider:ProviderInstanceRecord}): CatalogCommit {
     this.admit(command);
     if(input.workspaceId!==context.workspace.workspaceId||input.providerInstanceId!==context.provider.providerInstanceId||!["active","needs_verification"].includes(context.workspace.state)||!["configured","unconfigured"].includes(context.provider.state))throw new CatalogError("RESOURCE_SCOPE_MISMATCH");
     const method = "session.createNew";
     const hash = hashCatalogRequest(method,input,{workspaceId:context.workspace.workspaceId,providerInstanceId:context.provider.providerInstanceId,provider:context.provider.provider});
     return this.db.transaction(() => {
       const previous = this.reused(command,method,hash); if (previous) return previous;
+      // Adoption (T3 resume): the new Session continues the source Session's
+      // native conversation before its first Turn, so the decider attaches
+      // resumeSessionId to it. The source is referenced by Session id — never a
+      // raw native id — and must live in the same workspace/provider instance,
+      // own a native binding, and be settled (idle, nothing pending).
+      if (input.adoptNativeFrom !== undefined) {
+        const source = this.session(input.adoptNativeFrom);
+        if (!source) throw new CatalogError("SESSION_NOT_FOUND");
+        if (source.workspaceId !== input.workspaceId || source.providerInstanceId !== input.providerInstanceId) throw new CatalogError("NATIVE_ADOPT_SCOPE_MISMATCH", "Adoption requires the source Session in the same workspace and Provider instance");
+        if (!source.nativeHandle) throw new CatalogError("NATIVE_ADOPT_SOURCE_UNAVAILABLE", "The source Session has no native conversation to adopt");
+        this.assertIdle(input.adoptNativeFrom);
+      }
       const id = randomUUID();
       this.store.createSession(context.workspace.canonicalRoot,context.provider.provider,id);
       this.db.prepare("UPDATE sessions SET workspace_id=? WHERE id=?").run(input.workspaceId,id);
       this.db.prepare("INSERT INTO session_catalog VALUES(?,?,?,NULL,'unloaded',NULL)").run(id,input.providerInstanceId,input.title);
       const at=new Date().toISOString();
+      if (input.adoptNativeFrom !== undefined) this.setNativeHandleUnchecked(id, this.requireSession(input.adoptNativeFrom).nativeHandle!);
       const summary = {...publicSessionSummary(this.requireSession(id)),revision:1,headSequence:1,updatedAt:at};
       const committed = this.store.commitCommand({sessionId:id,expectedRevision:0,occurredAt:at,build:() => ({result:summary,
         events:[{type:"session.created",payload:{sessionId:id,...input}}],receipts:[{...command,method,requestHash:hash,requestFormatVersion:2,targetSessionId:id,state:"completed",response:summary}]})})!;

@@ -416,6 +416,9 @@ export class HostCatalog {
                 this.assertActor(context.subjectId, "session:write");
                 this.assertRestoreReady();
                 const input = CreateSessionV2Schema.parse(frame.payload);
+                // Adoption reads the source Session's native binding, so the actor
+                // needs read access to that concrete Session as well.
+                if (input.adoptNativeFrom !== undefined) this.target(context, input.adoptNativeFrom, "session:read");
                 this.workspaces.requireControl(input.workspaceId);
                 this.providers.require(input.providerInstanceId);
                 syncAssertion(this.options.assertWorkspaceAccess?.(context.subjectId, input.workspaceId, "session:write") as unknown);

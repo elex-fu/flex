@@ -56,6 +56,10 @@
 - **留档**：`docs/design/interactive-scenes.md` 头部 2026-10-26→28 验证记录（含 r11 根因、r12/r14 重跑、codex 网页驱动记录与两条已知运维缺陷——dest-codex `web/` 需自 dest-claude 复制、每次驱动需 pairing-grant 重置周期）。
 
 ### T2（#28）Web 四面板（Recovery/Diff/Worktree/Revert）浏览器 E2E
+
+> **2026-10-31 交付（部分）**：新增 `apps/mvp-web/e2e/core-panels.spec.ts`（3 场景）与 turn 级驱动 `e2e/core-host-panels-main.ts`（`createHostApplication` + 真实 activation + 受管 Git + DeterministicAdapter 完成 Turn，不接触付费 Provider）。已交付浏览器场景：**Diff**（真实 Turn 前后检查点 + 工作区变更渲染 + 文件 patch + 刷新零重发）；**Revert 预览**（预览计划渲染 + 无 Provider rewind 能力时投影具体不可用原因，零回退命令派发）；**Worktree**（创建后刷新页面只核对原操作，无第二资源）；**Recovery**（Host SIGKILL 重启 + 检查原执行产出新鲜证据 + fail-closed 投影"Host 要求本地检查" + 零重放）。全套浏览器 E2E 38/38 通过。
+> **剩余**：reconcile 放行与 rollbackToSafety 的浏览器场景需要 deterministic 环境提供原生产者停止证明（进程/native 终态收据）或 native-rewind 能力的适配器；当前由 R4 恢复链（vitest）与真实 Provider 运行覆盖。
+
 - **现状**：CoreControls 控制器与四面板已接线，会话元数据/草稿/readiness 有真实 Host E2E；四个高危面板缺浏览器层场景。
 - **实现方式**：同一 Playwright 驱动骨架上按面板写场景：Recovery（制造 outcome_unknown→inspect→reconcile 放行）、Diff（turn 前后 before/after + 差异渲染）、Worktree（创建/选择/并发提示）、Revert（preview→workspaceRestore blocked→rollbackToSafety 的 UI 侧投影）；每场景覆盖浏览器刷新/断线重连不重复任务、不串会话（A5/A6/A13 退出条件）。
 - **验收标准**：四面板各至少一条真实 Host 驱动的浏览器场景记录；刷新/重连断言通过。

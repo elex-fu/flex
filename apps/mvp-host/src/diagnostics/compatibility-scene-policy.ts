@@ -169,7 +169,7 @@ export class CompatibilityScenePolicy {
   }
   private assertStart(input: CompatibilitySceneStart): void {
     this.assertSource();
-    if (input.method !== "session.startTurn" || input.sessionId !== this.binding.sessionId
+    if (input.method !== "session.startTurn" || input.sessionId !== this.binding.sessionId && !this.isAdopted(input.sessionId)
       || !this.commandIds.includes(input.commandId) || this.promptByCommandId.get(input.commandId) !== input.prompt
       || !/^[a-f0-9]{64}$/.test(input.requestHash)) fail("COMPATIBILITY_SCENE_REQUEST_REJECTED");
     this.options.assertBaseline(input.actorId, input.sessionId);
@@ -204,7 +204,27 @@ export class CompatibilityScenePolicy {
     if ("prompt" in input) this.assertStart(input); else this.assertControl(input); return input;
   }
   assertResource(permit: CompatibilityScenePermit, binding: CompatibilitySceneBinding): void {
-    this.original(permit); if (!same(binding, this.binding)) fail("COMPATIBILITY_SCENE_BINDING_CHANGED");
+    this.original(permit);
+    if (same(binding, this.binding)) return;
+    // T3 resume: a Session that adopted the binding Session's native
+    // conversation may run the scene's resume turn; every binding fact other
+    // than the Session id must still match the policy binding exactly.
+    if (binding.sessionId !== this.binding.sessionId && this.isAdopted(binding.sessionId)
+      && same({ ...binding, sessionId: this.binding.sessionId }, this.binding)) return;
+    fail("COMPATIBILITY_SCENE_BINDING_CHANGED");
+  }
+  /**
+   * T3 resume adoption proof: the Session carries the same native binding as
+   * the policy's bound Session (session.createNew adoptNativeFrom seeds it),
+   * so a start on it continues the bound conversation. Re-read on every
+   * assertion; adoption is durable but never assumed.
+   */
+  private isAdopted(sessionId: string): boolean {
+    if (sessionId === this.binding.sessionId) return false;
+    const handle = (id: string) => this.options.store.db.prepare("SELECT native_handle_json FROM session_catalog WHERE session_id=?").get(id) as { native_handle_json: string | null } | undefined;
+    const source = handle(this.binding.sessionId)?.native_handle_json ?? null;
+    const adopted = handle(sessionId)?.native_handle_json ?? null;
+    return Boolean(source && adopted && source === adopted);
   }
   assertProvider(permit: CompatibilityScenePermit, provider: ProviderInstanceRecord): void {
     this.original(permit);

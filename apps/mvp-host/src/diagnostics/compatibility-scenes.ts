@@ -13,7 +13,7 @@ import { compatibilityDigest } from "./compatibility-integrity.js";
  *
  * Pure data + derivations only; no I/O, no store access.
  */
-export type CompatibilitySceneSegmentId = "basic" | "approval" | "interrupt" | "reconnect";
+export type CompatibilitySceneSegmentId = "basic" | "approval" | "interrupt" | "reconnect" | "resume";
 export type CompatibilitySceneSegment = Readonly<{
   id: CompatibilitySceneSegmentId;
   /** Fixed per scene version; pinned end-to-end by the scene policy. */
@@ -48,6 +48,13 @@ export const COMPATIBILITY_SCENE_APPROVAL_PROMPT_2 = "在当前工作区创建�
 export const COMPATIBILITY_SCENE_INTERRUPT_PROMPT = "从 1 数到 50，每数一个数字就输出一次，不要做任何其他事";
 /** The reconnect turn reuses the basic prompt; the restart is the event. */
 export const COMPATIBILITY_SCENE_RECONNECT_PROMPT = COMPATIBILITY_SCENE_BASIC_PROMPT;
+/**
+ * The resume prompt requires the prior conversation: it asks the model to
+ * recall what the basic segment asked, which a fresh native conversation
+ * cannot answer. The adopted Session's first Turn carries resumeSessionId,
+ * so the provider must continue the source Session's native thread.
+ */
+export const COMPATIBILITY_SCENE_RESUME_PROMPT = "我们之前的对话里我让你回复什么？只回复那两个字，不要做任何其他事";
 
 export const BASIC_SEGMENT: CompatibilitySceneSegment = Object.freeze({
   id: "basic", prompt: COMPATIBILITY_SCENE_BASIC_PROMPT, repetitions: 10, commandCount: 10, capability: "turn",
@@ -63,6 +70,17 @@ const INTERRUPT_SEGMENT: CompatibilitySceneSegment = Object.freeze({
 const RECONNECT_SEGMENT: CompatibilitySceneSegment = Object.freeze({
   id: "reconnect", prompt: COMPATIBILITY_SCENE_RECONNECT_PROMPT, repetitions: 1, commandCount: 1, capability: "reconnect",
 });
+/**
+ * The resume segment's turn runs in a NEW Session that adopted the basic
+ * segment's native conversation (session.createNew adoptNativeFrom). The
+ * segment capability stays "reconnect" — the destination publication mapping
+ * (reconnect -> resumeConversation) and the recorder's native kind both
+ * already exist, and adoption evidence distinguishes itself through the
+ * NATIVE_RESUME_ADOPTED evidence code.
+ */
+const RESUME_SEGMENT: CompatibilitySceneSegment = Object.freeze({
+  id: "resume", prompt: COMPATIBILITY_SCENE_RESUME_PROMPT, repetitions: 1, commandCount: 1, capability: "reconnect",
+});
 
 /** sceneVersion -> ordered segments. Registry insertion order is irrelevant; lookups are by key. */
 export const SCENE_REGISTRY: ReadonlyMap<string, readonly CompatibilitySceneSegment[]> = new Map([
@@ -71,6 +89,7 @@ export const SCENE_REGISTRY: ReadonlyMap<string, readonly CompatibilitySceneSegm
   ["flyx-c5-interrupt-v1", Object.freeze([BASIC_SEGMENT, INTERRUPT_SEGMENT])],
   ["flyx-c6-reconnect-v1", Object.freeze([BASIC_SEGMENT, RECONNECT_SEGMENT])],
   ["flyx-c7-interactive-v1", Object.freeze([BASIC_SEGMENT, APPROVAL_SEGMENT, INTERRUPT_SEGMENT, RECONNECT_SEGMENT])],
+  ["flyx-c8-resume-v1", Object.freeze([BASIC_SEGMENT, RESUME_SEGMENT])],
 ]);
 
 export type CompatibilitySceneCapability = "turn" | "approval" | "interrupt" | "reconnect";

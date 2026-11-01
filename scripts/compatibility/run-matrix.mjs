@@ -131,10 +131,15 @@ async function startHost({ layer, combo, scratch, nativePath, runId, sceneVersio
 export class RpcClient {
   constructor(ws) {
     this.ws = ws; this.next = 0; this.pending = new Map(); this.waiters = new Set(); this.events = [];
+    this.generation = null; this.serverHello = null;
     ws.onmessage = (message) => { try { this.handleFrame(JSON.parse(typeof message.data === "string" ? message.data : "")); } catch {} };
     ws.onclose = () => { for (const settle of this.pending.values()) settle({ ok: false, error: { code: "WS_CLOSED" } }); this.pending.clear(); };
   }
   handleFrame(frame) {
+    // v2 heartbeat: answer every ping so the gateway's liveness lease holds.
+    if (frame?.type === "ping") { try { this.ws.send(JSON.stringify({ type: "pong", nonce: frame.nonce, ...(this.generation !== null ? { transportGeneration: this.generation } : {}) })); } catch {} return; }
+    if (frame?.type === "server.hello") { this.serverHello = frame; return; }
+    if (frame?.type === "pong") return;
     if (frame?.type === "response") { const settle = this.pending.get(frame.id); if (settle) { this.pending.delete(frame.id); settle(frame); } }
     if (frame?.type === "event") {
       this.events.push(frame.event); if (this.events.length > 1024) this.events.shift();
@@ -148,12 +153,24 @@ export class RpcClient {
       else if (frame?.type === "response") log("rpc#" + frame.id + (frame.ok ? " ok" : " error=" + JSON.stringify(frame.error ?? null)));
     }
   }
+  /** v2 protocol hello: required for catalog RPCs (session.createNew, explicit session.startTurn). */
+  hello({ clientId, hostId }) {
+    this.generation = Date.now();
+    return new Promise((done, reject) => {
+      const timer = setTimeout(() => { reject(coded("HELLO_TIMEOUT")); }, 15_000);
+      const poll = setInterval(() => { if (this.serverHello) { clearInterval(poll); clearTimeout(timer); done(this.serverHello); } }, 20);
+      const stop = () => { clearInterval(poll); clearTimeout(timer); };
+      this.ws.once("close", () => { stop(); reject(coded("WS_CLOSED")); });
+      try { this.ws.send(JSON.stringify({ type: "client.hello", clientId, hostId, protocol: { min: 2, max: 2 }, capabilities: ["session-registry-v1"], transportGeneration: this.generation })); }
+      catch (error) { stop(); reject(error); }
+    });
+  }
   call(method, payload, commandId, timeoutMs = 30_000) {
     const id = "matrix-" + (++this.next);
     return new Promise((done, reject) => {
       const timer = setTimeout(() => { this.pending.delete(id); reject(coded("RPC_TIMEOUT")); }, timeoutMs);
       this.pending.set(id, (response) => { clearTimeout(timer); done(response); });
-      try { this.ws.send(JSON.stringify({ type: "request", id, method, payload, ...(commandId ? { commandId } : {}) })); }
+      try { this.ws.send(JSON.stringify({ type: "request", id, method, payload, ...(commandId ? { commandId } : {}), ...(this.generation !== null ? { transportGeneration: this.generation } : {}) })); }
       catch (error) { clearTimeout(timer); this.pending.delete(id); reject(error); }
     });
   }
@@ -169,24 +186,38 @@ export class RpcClient {
   waitTerminal(turnId, timeoutMs) { return this.waitEvent((event) => TERMINALS.has(event?.type) && event?.payload?.turnId === turnId, timeoutMs); }
   close() { this.ws.close(); }
 }
-export async function openClient(info) {
+export async function openClient(info, options = {}) {
   const require = createRequire(join(ROOT, "apps/mvp-host/package.json"));
   const WebSocket = require("ws");
   const post = async (path, body, cookie) => {
     const response = await fetch(new URL(path, info.baseUrl), { method: "POST", headers: { "content-type": "application/json", ...(cookie ? { cookie } : {}) }, body: JSON.stringify(body), signal: AbortSignal.timeout(15_000) });
     if (!response.ok) throw coded("AUTH_EXCHANGE_FAILED"); return response;
   };
-  const { credential } = await (await post("/api/pairing/exchange", { token: info.token })).json();
-  const auth = await post("/api/auth/browser-session", { credential });
-  const cookie = (auth.headers.getSetCookie?.() ?? []).map((value) => value.split(";")[0]).find((value) => value.startsWith("flyx_session="));
-  if (!cookie) throw coded("AUTH_COOKIE_MISSING");
+  // A second connection on the same Host reuses the primary client's
+  // browser-session cookie: the pairing token is single-use and already
+  // consumed, but the cookie mints fresh per-connection WS tickets.
+  let cookie = options.cookie;
+  if (!cookie) {
+    const { credential } = await (await post("/api/pairing/exchange", { token: info.token })).json();
+    const auth = await post("/api/auth/browser-session", { credential });
+    cookie = (auth.headers.getSetCookie?.() ?? []).map((value) => value.split(";")[0]).find((value) => value.startsWith("flyx_session="));
+    if (!cookie) throw coded("AUTH_COOKIE_MISSING");
+  }
   const { ticket } = await (await post("/api/auth/websocket-ticket", {}, cookie)).json();
   const ws = new WebSocket(info.baseUrl.replace(/^http/, "ws") + "/api/ws?ticket=" + encodeURIComponent(ticket), { origin: info.baseUrl });
   await new Promise((done, reject) => {
     const timer = setTimeout(() => reject(coded("WS_CONNECT_TIMEOUT")), 15_000);
     ws.onopen = () => { clearTimeout(timer); done(); }; ws.onerror = () => { clearTimeout(timer); reject(coded("WS_CONNECT_FAILED")); };
   });
-  const client = new RpcClient(ws);
+  const client = new RpcClient(ws); client.cookie = cookie;
+  // A v2-hello connection unlocks catalog RPCs (session.createNew, explicit
+  // session.startTurn/getEvents). Kept opt-in: the primary scene connection
+  // stays on the legacy no-hello path so existing segments keep the exact
+  // r-series behavior, and only the resume segment opens a hello client.
+  if (options.hello) {
+    if (!info.host?.hostId) throw coded("HELLO_HOST_IDENTITY_UNAVAILABLE");
+    await client.hello({ clientId: "matrix-" + randomUUID(), hostId: info.host.hostId });
+  }
   const subscribed = await client.call("session.subscribe", { afterSequence: 0 });
   if (!subscribed.ok) { client.close(); throw coded("SUBSCRIBE_FAILED"); }
   return client;
@@ -277,7 +308,7 @@ async function runTurn(client, { layer, index, prompt, scenario = "turn", comman
   return record;
 }
 /** One scene segment's driving, against the currently-open client (design §4). */
-async function runSegment(segment, slot, commandIds, client, { layer, promptOverrides, workspace, provider = "claude" }) {
+async function runSegment(segment, slot, commandIds, client, { layer, promptOverrides, workspace, provider = "claude", info }) {
   const records = [];
   for (let index = 1; index <= segment.repetitions; index += 1) {
     // Per-slot prompt: the approval segment pins distinct content per
@@ -295,11 +326,78 @@ async function runSegment(segment, slot, commandIds, client, { layer, promptOver
       records.push(await runTurn(client, { layer, index, prompt, scenario: "approval", approvalAction: index === 1 ? "allow_once" : "deny", ...(commandIds ? { commandId: commandIds[slot + index - 1] } : {}) }));
     } else if (segment.id === "interrupt") {
       records.push(await runTurn(client, { layer, index, prompt, scenario: "interrupt", provider, ...(commandIds ? { commandId: commandIds[slot + index - 1] } : {}) }));
+    } else if (segment.id === "resume") {
+      // A dedicated v2-hello connection carries the catalog RPCs; the primary
+      // scene connection keeps its legacy v1 frames untouched. Its cookie
+      // mints this connection's ticket (the pairing token is single-use).
+      const resumeClient = await openClient(info, { hello: true, ...(client.cookie ? { cookie: client.cookie } : {}) });
+      try {
+        records.push(await runResumeTurn(resumeClient, { layer, index, prompt, provider, ...(commandIds ? { commandId: commandIds[slot + index - 1] } : {}) }));
+      } finally { resumeClient.close(); }
     } else {
       records.push(await runTurn(client, { layer, index, prompt, ...(commandIds ? { commandId: commandIds[slot + index - 1] } : {}) }));
     }
   }
   return records;
+}
+/**
+ * T3 resume segment: create a NEW Session that adopts the basic segment's
+ * native conversation (session.createNew adoptNativeFrom) and run its first
+ * Turn through the catalog (explicit sessionId). The v1 event subscription
+ * covers only the legacy Session, so the adopted Session's terminal is read
+ * by polling session.getEvents; the native adoption evidence itself is signed
+ * by the Host recorder (NATIVE_RESUME_ADOPTED) and enforced by the run
+ * evaluation's reconnect requirement.
+ */
+async function runResumeTurn(client, { layer, index, prompt, provider, commandId }) {
+  const start = Date.now();
+  const record = { layer, scenario: "turn", index, promptHash: hash(prompt), startedAt: new Date(start).toISOString(), turnIdHash: null, terminalType: null, result: "failed", errorCode: null, admissionRetries: 0, resumed: true };
+  try {
+    const snapshot = await client.call("host.getSnapshot", {}, undefined, 30_000);
+    if (!snapshot.ok || typeof snapshot.payload?.session?.id !== "string") { if (!snapshot.ok) log("resume getSnapshot error " + JSON.stringify(snapshot.error)); throw coded(snapshot.error?.code ?? "LEGACY_SNAPSHOT_UNAVAILABLE"); }
+    const adoptCommandId = (commandId ?? randomUUID()) + "-create";
+    // The workspace checkout is exclusive: close the source Session's resident
+    // runtime first so its lease frees for the adopted Session's turn. This is
+    // the product's own model — leaving the old Session to continue in a new one.
+    const close = await client.call("session.closeRuntime", { sessionId: snapshot.payload.session.id, expectedRevision: snapshot.payload.session.revision }, adoptCommandId + "-close", 60_000);
+    if (!close.ok) log("resume closeRuntime error " + JSON.stringify(close.error));
+    // Idempotent per commandId: a replay after a mid-segment retry reuses the adopted Session.
+    const created = await client.call("session.createNew", { workspaceId: "default-workspace", providerInstanceId: `default-${provider}`, title: "resume-adopted", adoptNativeFrom: snapshot.payload.session.id }, adoptCommandId, 30_000);
+    if (!created.ok || typeof created.payload?.session?.sessionId !== "string") { if (!created.ok) log("resume createNew error " + JSON.stringify(created.error)); throw coded(created.error?.code ?? "RESUME_SESSION_CREATE_FAILED"); }
+    const adoptedSessionId = created.payload.session.sessionId;
+    const admissionId = commandId ?? randomUUID();
+    let response;
+    for (let attempt = 0; ; attempt += 1) {
+      response = await client.call("session.startTurn", { sessionId: adoptedSessionId, prompt }, admissionId, 120_000);
+      if (response.ok || !RETRYABLE_ADMISSION.has(response.error?.code) || attempt >= ADMISSION_RETRY_LIMIT) break;
+      record.admissionRetries += 1;
+      await new Promise((done) => setTimeout(done, ADMISSION_RETRY_DELAY_MS));
+    }
+    if (!response.ok || typeof response.payload?.turnId !== "string") {
+      if (!response.ok) log("resume startTurn error " + JSON.stringify(response.error));
+      throw coded(response.error?.code ?? "TURN_ADMISSION_FAILED");
+    }
+    const turnId = response.payload.turnId; record.turnIdHash = hash(turnId);
+    const deadline = Date.now() + (layer === "real" ? Number(process.env.MATRIX_RESUME_POLL_MS ?? 600_000) : 30_000);
+    let terminal = null;
+    while (Date.now() < deadline && !terminal) {
+      await new Promise((done) => setTimeout(done, layer === "real" ? 1_000 : 100));
+      const page = await client.call("session.getEvents", { sessionId: adoptedSessionId, afterSequence: 0, limit: 200 }, undefined, 30_000);
+      if (!page.ok) { log("resume getEvents error " + JSON.stringify(page.error)); continue; }
+      terminal = (page.payload?.events ?? []).find((event) => TERMINALS.has(event?.type) && event?.payload?.turnId === turnId) ?? null;
+      // A dispatch failure settles as turn.reconciled (the recovery marking),
+      // not turn.failed; treat a settled outcome as this turn's terminal.
+      if (!terminal) {
+        const reconciled = (page.payload?.events ?? []).find((event) => event?.type === "turn.reconciled" && event?.payload?.turnId === turnId);
+        if (reconciled) terminal = { type: "turn.failed", reconciled: true };
+      }
+    }
+    if (!terminal) throw coded("EVENT_TIMEOUT");
+    record.terminalType = terminal.type;
+    record.result = terminal.type === "turn.completed" ? "passed" : "failed";
+  } catch (error) { record.errorCode = code(error); }
+  record.durationMs = Date.now() - start;
+  return record;
 }
 async function runLayer(layer, combo, context) {
   let host;
@@ -342,7 +440,7 @@ async function runLayer(layer, combo, context) {
           host = await startHost({ layer, combo, ...context });
           client = await openClient(host.info);
         }
-        records.push(...await runSegment(segment, slot, commandIds, client, { layer, workspace: join(context.scratch, layer, "workspace"), provider: combo.provider }));
+        records.push(...await runSegment(segment, slot, commandIds, client, { layer, workspace: join(context.scratch, layer, "workspace"), provider: combo.provider, info: host.info }));
         slot += segment.commandCount;
       }
     } finally { client.close(); }

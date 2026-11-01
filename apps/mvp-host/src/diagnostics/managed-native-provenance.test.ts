@@ -150,6 +150,23 @@ describe("interactive provenance (interrupt / approval / reconnect)", () => {
     f.db.exec("DELETE FROM interaction_delivery_evidence");
     expect(() => resolveManagedNativeProvenance(f.db, f.context, approval, f.artifact)).toThrow("COMPATIBILITY_INTERACTION_DELIVERY_UNVERIFIED");
   });
+  it("verifies a resume pin: one resume intent plus a binding another Session established", () => {
+    const f = fixture();
+    const resume = { ...f.evidence, kind: "reconnect" as const, evidenceCode: "NATIVE_RESUME_ADOPTED" };
+    // Same-Session bindings alone (no restart, no adoption) pin nothing.
+    expect(() => resolveManagedNativeProvenance(f.db, f.context, resume, f.artifact)).toThrow("COMPATIBILITY_RECONNECT_PIN_MISSING");
+    f.db.prepare("INSERT INTO execution_intents(id,session_id,turn_id,attempt_id,kind,payload_json) VALUES(?,?,?,?,?,?)")
+      .run("intent-1", "session", "turn", "attempt", "start_turn", JSON.stringify({ turnId: "turn", prompt: "fixture", resumeSessionId: "native-session" }));
+    // The resume intent exists but the native conversation was only ever
+    // established by this Session: a plain continuation, not adoption.
+    expect(() => resolveManagedNativeProvenance(f.db, f.context, resume, f.artifact)).toThrow("COMPATIBILITY_RECONNECT_PIN_MISSING");
+    // A source Session's binding for the same native conversation is adoption.
+    const source = { ...f.context, sessionId: "session-source", flyxTurnId: "turn-source", attemptId: "attempt-source" };
+    f.db.prepare("INSERT INTO native_turn_bindings(turn_id,attempt_id,provider,provider_instance_id,session_id,native_session_id,native_turn_id,workspace_path,configuration_fingerprint,verified_version,context_json) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
+      .run(source.flyxTurnId, source.attemptId, "codex", "provider-instance", "session-source", "native-session", "native-turn-source", "/fixture/canonical", "irrelevant-fingerprint", "unknown", JSON.stringify(source));
+    const observed = resolveManagedNativeProvenance(f.db, f.context, resume, f.artifact);
+    expect(observed.nativeObservationDigest).toMatch(/^[a-f0-9]{64}$/);
+  });
   it("verifies a reconnect pin: one resume intent plus an earlier binding under another host generation", () => {
     const f = fixture();
     const earlier = { ...f.context, flyxTurnId: "turn-earlier", attemptId: "attempt-earlier", hostOwnerGeneration: 0 };

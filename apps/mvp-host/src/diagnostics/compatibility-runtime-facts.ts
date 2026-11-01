@@ -19,7 +19,7 @@ import { CompatibilityEvidenceRecorder, compatibilityEvidenceHash, type NativeCo
 import { compatibilityCanonicalJson, compatibilityDigest } from "./compatibility-integrity.js";
 import { COMPATIBILITY_SCENE_VERSION } from "./compatibility-readiness.js";
 import { sceneSegments } from "./compatibility-scenes.js";
-import { resolveManagedNativeProvenance, compatibilityInteractionAnchor, confirmedCompatibilityApprovalInteractions, resolveCompatibilityReconnectPin } from "./managed-native-provenance.js";
+import { resolveManagedNativeProvenance, compatibilityInteractionAnchor, confirmedCompatibilityApprovalInteractions, resolveCompatibilityReconnectPin, resolveCompatibilityResumePin } from "./managed-native-provenance.js";
 import { measureRuntimeFile, measuredHostBuildDigest, type PlannedNativeArtifact } from "./planned-native-artifact.js";
 
 const fail = (code: string): never => { throw new OperationsError(code); };
@@ -180,6 +180,17 @@ export function createCompatibilityCommittedRecorder(options: {
             ...(facts.provider === "claude" ? { nativeResultId: facts.nativeSourceId } : { nativeTurnId: String(facts.binding.native_turn_id) }),
             nativeSessionId: String(facts.binding.native_session_id), attemptId: context.attemptId, launchRef: facts.matches[0]!.id, stopRef: facts.matches[0]!.id,
             evidenceCode: "NATIVE_RECONNECT_RESUMED" });
+        }
+        // T3 resume: a completed turn that continued a native conversation
+        // another Session established is adoption evidence, recorded under the
+        // reconnect kind so the existing capability plumbing (native counts,
+        // destination resumeConversation publication) applies unchanged.
+        if (completed && resolveCompatibilityResumePin(options.db, context, String(facts.binding.native_session_id))) {
+          await recorder.record({ provider: facts.provider, kind: "reconnect", capability: "reconnect", result: "passed",
+            nativeEvent: facts.provider === "claude" ? "result" : "turn/completed", nativeSourceId: facts.nativeSourceId,
+            ...(facts.provider === "claude" ? { nativeResultId: facts.nativeSourceId } : { nativeTurnId: String(facts.binding.native_turn_id) }),
+            nativeSessionId: String(facts.binding.native_session_id), attemptId: context.attemptId, launchRef: facts.matches[0]!.id, stopRef: facts.matches[0]!.id,
+            evidenceCode: "NATIVE_RESUME_ADOPTED" });
         }
         for (const row of confirmedCompatibilityApprovalInteractions(options.db, context)) {
           if (!row.native_request_id || !row.native_method) continue;

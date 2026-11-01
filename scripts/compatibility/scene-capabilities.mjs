@@ -9,6 +9,10 @@ export const SCENE_CAPABILITY_POLICY = new Map([
   ["approval", "interactiveApprovals"],
   ["interrupt", "interrupt"],
   ["reconnect", "resumeConversation"],
+  // T3 alias: the resume scene's capability also publishes resumeConversation;
+  // "reconnect" and "resume" are alternative names for the same policy (the
+  // duplicate check refuses passing both).
+  ["resume", "resumeConversation"],
 ]);
 
 /** Parses a comma-separated --capabilities value into ordered policy names. */

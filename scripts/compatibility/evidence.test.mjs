@@ -192,13 +192,15 @@ test("canonical signatures reject tampering and old unsigned evidence; basic sco
 });
 
 test("scene registry mirror: registered scenes, segment order, and per-scene command families", () => {
-  assert.deepEqual([...SCENE_NAMES.keys()].sort(), ["approval", "basic", "interactive", "interrupt", "reconnect"]);
-  assert.equal(SCENE_REGISTRY.size, 5);
+  assert.deepEqual([...SCENE_NAMES.keys()].sort(), ["approval", "basic", "interactive", "interrupt", "reconnect", "resume"]);
+  assert.equal(SCENE_REGISTRY.size, 6);
   assert.equal(sceneSegments("flyx-c99-unknown-v1"), undefined);
   assert.deepEqual(sceneSegments("flyx-c4-approval-v1").map((segment) => segment.id), ["basic", "approval"]);
   assert.deepEqual(sceneSegments("flyx-c7-interactive-v1").map((segment) => segment.id), ["basic", "approval", "interrupt", "reconnect"]);
+  assert.deepEqual(sceneSegments("flyx-c8-resume-v1").map((segment) => segment.id), ["basic", "resume"]);
   assert.equal(sceneCommandCount("flyx-c3-basic-v1"), 10);
   assert.equal(sceneCommandCount("flyx-c7-interactive-v1"), 14);
+  assert.equal(sceneCommandCount("flyx-c8-resume-v1"), 11);
   assert.equal(sceneCommandCount("flyx-c99-unknown-v1"), 0);
   // The legacy c3 family keeps its pre-registry shape byte-for-byte.
   const legacy = compatibilitySceneCommandIds("flyx-c3-basic-v1", "run-1");
@@ -210,6 +212,9 @@ test("scene registry mirror: registered scenes, segment order, and per-scene com
   assert.equal(interactive.filter((id) => id.includes("-approval-")).length, 2);
   assert.equal(interactive.filter((id) => id.includes("-interrupt-")).length, 1);
   assert.equal(interactive.filter((id) => id.includes("-reconnect-")).length, 1);
+  const resume = compatibilitySceneCommandIds("flyx-c8-resume-v1", "run-1");
+  assert.ok(resume.every((id) => /^compat-[a-f0-9]{32}-(basic|resume)-\d+$/.test(id)));
+  assert.equal(resume.filter((id) => id.includes("-resume-")).length, 1);
   assert.throws(() => compatibilitySceneCommandIds("flyx-c99-unknown-v1", "run-1"), /MATRIX_SCENE_UNSUPPORTED/);
 });
 
@@ -237,6 +242,15 @@ test("scene-aware verification: reconnect scenes demand reconnect evidence, inte
   // A single approval observation is not enough: the scene demands two.
   const oneApproval = scene(interactiveRecords.filter((value) => !(value.kind === "approval" && value.nativeRequestIdHash === h("2"))), "flyx-c7-interactive-v1");
   assert.equal(evaluateVerification({ ...interactiveInput, native: oneApproval }).currentVerification, "deterministic-verified");
+  // T3 resume scene: the adoption record (reconnect kind, NATIVE_RESUME_ADOPTED)
+  // is the scene's continuity evidence on top of its turns. (Single-character
+  // turn indexes: the fixture h() is repeat-based, so two-digit indexes would
+  // exceed the 64-char hash shape and invalidate the record.)
+  const resumeRecords = [Array.from("0123456789a", (character) => turn(character, "flyx-c8-resume-v1")),
+    record("reconnect", { sceneVersion: "flyx-c8-resume-v1", nativeEvent: "turn/completed", evidenceCode: "NATIVE_RESUME_ADOPTED" })].flat();
+  const dbgParsed = scene(resumeRecords, "flyx-c8-resume-v1"); console.error("DBG records=" + dbgParsed.records.length + " invalid=" + dbgParsed.invalid + " kinds=" + JSON.stringify(dbgParsed.records.map(r=>r.kind))); const resumeInput = { combo: { ...combo, capabilities: ["turn", "reconnect"] }, deterministic: layers10, real: layers10, observed, native: scene(resumeRecords, "flyx-c8-resume-v1"), requirements: sceneRequirements, sceneVersion: "flyx-c8-resume-v1" };  assert.equal(evaluateVerification(resumeInput).currentVerification, "fully-verified");
+  const withoutAdoption = scene(resumeRecords.filter((value) => value.kind !== "reconnect"), "flyx-c8-resume-v1");
+  assert.equal(evaluateVerification({ ...resumeInput, native: withoutAdoption }).currentVerification, "deterministic-verified");
 });
 
 // The script-side registry must never drift from the built host registry

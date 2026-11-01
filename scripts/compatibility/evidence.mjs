@@ -50,16 +50,19 @@ export const SCENE_BASIC_PROMPT = "回复 OK 两个字母，不要做任何其�
 export const SCENE_APPROVAL_PROMPT = "在当前工作区创建文件 approval-scene.txt，内容为 OK，然后回复 DONE，不要做任何其他事";
 export const SCENE_APPROVAL_PROMPT_2 = "在当前工作区创建文件 approval-scene.txt，内容为 DENIED，然后回复 DONE，不要做任何其他事";
 export const SCENE_INTERRUPT_PROMPT = "从 1 数到 50，每数一个数字就输出一次，不要做任何其他事";
+export const SCENE_RESUME_PROMPT = "我们之前的对话里我让你回复什么？只回复那两个字，不要做任何其他事";
 const BASIC_SEGMENT = Object.freeze({ id: "basic", prompt: SCENE_BASIC_PROMPT, repetitions: 10, commandCount: 10, capability: "turn" });
 const APPROVAL_SEGMENT = Object.freeze({ id: "approval", prompt: SCENE_APPROVAL_PROMPT, prompts: Object.freeze([SCENE_APPROVAL_PROMPT, SCENE_APPROVAL_PROMPT_2]), repetitions: 2, commandCount: 2, capability: "approval" });
 const INTERRUPT_SEGMENT = Object.freeze({ id: "interrupt", prompt: SCENE_INTERRUPT_PROMPT, repetitions: 1, commandCount: 1, capability: "interrupt" });
 const RECONNECT_SEGMENT = Object.freeze({ id: "reconnect", prompt: SCENE_BASIC_PROMPT, repetitions: 1, commandCount: 1, capability: "reconnect" });
+const RESUME_SEGMENT = Object.freeze({ id: "resume", prompt: SCENE_RESUME_PROMPT, repetitions: 1, commandCount: 1, capability: "reconnect" });
 export const SCENE_REGISTRY = new Map([
   ["flyx-c3-basic-v1", Object.freeze([BASIC_SEGMENT])],
   ["flyx-c4-approval-v1", Object.freeze([BASIC_SEGMENT, APPROVAL_SEGMENT])],
   ["flyx-c5-interrupt-v1", Object.freeze([BASIC_SEGMENT, INTERRUPT_SEGMENT])],
   ["flyx-c6-reconnect-v1", Object.freeze([BASIC_SEGMENT, RECONNECT_SEGMENT])],
   ["flyx-c7-interactive-v1", Object.freeze([BASIC_SEGMENT, APPROVAL_SEGMENT, INTERRUPT_SEGMENT, RECONNECT_SEGMENT])],
+  ["flyx-c8-resume-v1", Object.freeze([BASIC_SEGMENT, RESUME_SEGMENT])],
 ]);
 /** --scene name -> the registered sceneVersion. */
 export const SCENE_NAMES = new Map([
@@ -68,6 +71,7 @@ export const SCENE_NAMES = new Map([
   ["interrupt", "flyx-c5-interrupt-v1"],
   ["reconnect", "flyx-c6-reconnect-v1"],
   ["interactive", "flyx-c7-interactive-v1"],
+  ["resume", "flyx-c8-resume-v1"],
 ]);
 export function sceneSegments(sceneVersion) { return SCENE_REGISTRY.get(sceneVersion); }
 export function sceneCommandCount(sceneVersion) { return sceneSegments(sceneVersion)?.reduce((total, segment) => total + segment.commandCount, 0) ?? 0; }
@@ -217,7 +221,9 @@ export function evaluateVerification({ combo, deterministic, real, native, obser
   const sceneCounts = sceneSegments(sceneVersion)?.reduce((required, segment) => {
     if (segment.id === "approval") required.approvals = Math.max(required.approvals, segment.repetitions);
     if (segment.id === "interrupt") required.interrupts = Math.max(required.interrupts, segment.repetitions);
-    if (segment.id === "reconnect") required.reconnects = Math.max(required.reconnects, segment.repetitions);
+    // The resume segment's adoption evidence is recorded under the reconnect
+    // kind (NATIVE_RESUME_ADOPTED), so it satisfies the reconnect requirement.
+    if (segment.id === "reconnect" || segment.id === "resume") required.reconnects = Math.max(required.reconnects, segment.repetitions);
     return required;
   }, { approvals: 0, interrupts: 0, reconnects: 0, recoveries: 0 }) ?? { approvals: 0, interrupts: 0, reconnects: 0, recoveries: 0 };
   const required = { turns: 10, ...sceneCounts, ...requirements.real };

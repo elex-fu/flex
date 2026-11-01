@@ -6,7 +6,9 @@ test("maps each evidence scene capability to its destination policy name", () =>
   assert.equal(SCENE_CAPABILITY_POLICY.get("approval"), "interactiveApprovals");
   assert.equal(SCENE_CAPABILITY_POLICY.get("interrupt"), "interrupt");
   assert.equal(SCENE_CAPABILITY_POLICY.get("reconnect"), "resumeConversation");
-  assert.equal(SCENE_CAPABILITY_POLICY.size, 3);
+  // T3 alias: the resume scene publishes the same policy as reconnect.
+  assert.equal(SCENE_CAPABILITY_POLICY.get("resume"), "resumeConversation");
+  assert.equal(SCENE_CAPABILITY_POLICY.size, 4);
 });
 
 test("parses comma-separated scene names in order, tolerating blanks", () => {

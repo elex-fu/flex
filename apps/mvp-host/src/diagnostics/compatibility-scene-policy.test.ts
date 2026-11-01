@@ -9,6 +9,7 @@ import { CommandEngine, hashCommandRequest } from "../orchestration/command-engi
 import { decideAcceptTurn } from "../orchestration/decider.js";
 import type { CommandPlan, CommandRequest } from "../orchestration/command-contract.js";
 import { openOwned } from "../storage/open-store.js";
+import { applyCatalogMigration } from "../storage/migrations/007-catalog.js";
 import { ExecutionStore } from "../storage/execution-store.js";
 import { authorizeCompatibilityRun } from "./compatibility-import.js";
 import { compatibilityEvidenceArtifactDigest, type CompatibilityEvidenceArtifact } from "./compatibility-evidence.js";
@@ -149,5 +150,35 @@ describe("opaque isolated first-scene policy", () => {
     expect(() => f.policy.authorizeControl({ ...interrupt, method: "session.startTurn" as never })).toThrow("COMPATIBILITY_SCENE_REQUEST_REJECTED");
     const permit = f.policy.authorizeControl(interrupt);
     f.setBaseline(false); expect(() => f.policy.assertResource(permit, f.binding)).toThrow("NATIVE_BOUNDARY_UNAVAILABLE");
+  });
+  it("admits a start on a Session that adopted the binding Session's native conversation (T3 resume)", async () => {
+    const f = await fixture();
+    applyCatalogMigration(f.store.db);
+    // Bind the source Session's native conversation, then let a second Session
+    // adopt it (session.createNew adoptNativeFrom seeds the same handle).
+    const handle = JSON.stringify({ v: 1, provider: "codex", providerInstanceId: f.binding.providerInstanceId, workspaceId: f.session.workspaceId, nativeSessionId: "native-conversation", provenance: "native" });
+    const at = new Date().toISOString();
+    f.store.db.prepare("INSERT INTO provider_instances(id, provider, executable, config_json, policy_version, state, verification_json, policy_capabilities_json, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)")
+      .run(f.binding.providerInstanceId, "codex", f.artifact.executablePath, "{}", 1, "configured", "{}", '["streamingText"]', at, at);
+    const insert = (sessionId: string) => f.store.db.prepare("INSERT INTO session_catalog(session_id, provider_instance_id, title, native_handle_json, residency_state) VALUES(?,?,?,?,?)")
+      .run(sessionId, f.binding.providerInstanceId, "fixture", handle, "unloaded");
+    insert(f.session.id);
+    const adopted = f.store.createSession(f.session.workspacePath, "codex");
+    insert(adopted.id);
+    // The adopted Session may take the scene's start permit and its resource
+    // binding matches with only the Session id differing.
+    const req = f.request();
+    const permit = f.policy.authorizeStart({ actorId: req.authSubjectId, commandId: req.commandId, method: req.method, prompt: COMPATIBILITY_BASIC_PROMPT, requestHash: req.requestHash, sessionId: adopted.id });
+    expect(() => f.policy.assertResource(permit, { ...f.binding, sessionId: adopted.id })).not.toThrow();
+    // A session with a DIFFERENT native conversation is not adopted and must fail.
+    const stranger = f.store.createSession(f.session.workspacePath, "codex");
+    f.store.db.prepare("INSERT INTO session_catalog(session_id, provider_instance_id, title, native_handle_json, residency_state) VALUES(?,?,?,?,?)")
+      .run(stranger.id, f.binding.providerInstanceId, "fixture", JSON.stringify({ ...JSON.parse(handle), nativeSessionId: "other-conversation" }), "unloaded");
+    expect(() => f.policy.authorizeStart({ actorId: req.authSubjectId, commandId: f.ids[1]!, method: req.method, prompt: COMPATIBILITY_BASIC_PROMPT, requestHash: req.requestHash, sessionId: stranger.id })).toThrow("COMPATIBILITY_SCENE_REQUEST_REJECTED");
+    expect(() => f.policy.assertResource(permit, { ...f.binding, sessionId: stranger.id })).toThrow("COMPATIBILITY_SCENE_BINDING_CHANGED");
+    // Dropping the adoption (handle divergence) revokes the already-issued
+    // permit: assertStart revalidates on every use.
+    f.store.db.prepare("UPDATE session_catalog SET native_handle_json=? WHERE session_id=?").run(JSON.stringify({ ...JSON.parse(handle), nativeSessionId: "diverged" }), adopted.id);
+    expect(() => f.policy.assertResource(permit, { ...f.binding, sessionId: adopted.id })).toThrow("COMPATIBILITY_SCENE_REQUEST_REJECTED");
   });
 });

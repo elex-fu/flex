@@ -15,14 +15,15 @@ import {
   COMPATIBILITY_SCENE_APPROVAL_PROMPT_2,
   COMPATIBILITY_SCENE_BASIC_PROMPT,
   COMPATIBILITY_SCENE_INTERRUPT_PROMPT,
+  COMPATIBILITY_SCENE_RESUME_PROMPT,
 } from "./compatibility-scenes.js";
 
 const runId = "scenes-test-run";
 
 describe("compatibility scene registry", () => {
-  it("registers exactly the five designed scene sets", () => {
+  it("registers exactly the six designed scene sets", () => {
     expect([...SCENE_REGISTRY.keys()].sort()).toEqual([
-      "flyx-c3-basic-v1", "flyx-c4-approval-v1", "flyx-c5-interrupt-v1", "flyx-c6-reconnect-v1", "flyx-c7-interactive-v1",
+      "flyx-c3-basic-v1", "flyx-c4-approval-v1", "flyx-c5-interrupt-v1", "flyx-c6-reconnect-v1", "flyx-c7-interactive-v1", "flyx-c8-resume-v1",
     ]);
     for (const [sceneVersion, segments] of SCENE_REGISTRY) {
       expect(sceneVersionForSegments(segments.map((segment) => segment.id))).toBe(sceneVersion);
@@ -50,6 +51,17 @@ describe("compatibility scene registry", () => {
     expect(ids[12]).toBe(`compat-${prefix}-interrupt-1`);
     expect(ids[13]).toBe(`compat-${prefix}-reconnect-1`);
     expect(sceneCommandCount("flyx-c7-interactive-v1")).toBe(14);
+  });
+
+  it("registers the resume scene as basic plus one adoption turn under the reconnect capability", () => {
+    const ids = compatibilitySceneCommandIds("flyx-c8-resume-v1", runId);
+    expect(ids).toHaveLength(11);
+    const prefix = compatibilityDigest({ sceneVersion: "flyx-c8-resume-v1", runId }).slice(0, 32);
+    expect(ids[10]).toBe(`compat-${prefix}-resume-1`);
+    expect(sceneCommandCount("flyx-c8-resume-v1")).toBe(11);
+    expect(sceneCapabilities("flyx-c8-resume-v1")).toEqual(["turn", "reconnect"]);
+    expect(scenePrompts("flyx-c8-resume-v1")).toEqual([COMPATIBILITY_SCENE_BASIC_PROMPT, COMPATIBILITY_SCENE_RESUME_PROMPT]);
+    expect(sceneSegmentForPrompt("flyx-c8-resume-v1", COMPATIBILITY_SCENE_RESUME_PROMPT)?.id).toBe("resume");
   });
 
   it("emits distinct families per scene version and prompt per segment", () => {

@@ -53,6 +53,22 @@ export function resolveCompatibilityReconnectPin(db: Database.Database, context:
     || originalContext.sessionId !== context.sessionId || originalContext.hostOwnerGeneration === context.hostOwnerGeneration) return undefined;
   return { resumeSessionId: nativeSessionId, establishedGeneration: originalContext.hostOwnerGeneration };
 }
+/**
+ * Resume pin (T3): the turn's start intent resumed a native session id that
+ * a DIFFERENT Session established — an adopted conversation (session.createNew
+ * adoptNativeFrom), not a host restart. The adopting Session's turn proves the
+ * provider really continued the source Session's native thread.
+ */
+export function resolveCompatibilityResumePin(db: Database.Database, context: DispatchContext, nativeSessionId: string): { adoptedFrom: string } | undefined {
+  const intents = db.prepare(`SELECT payload_json FROM execution_intents WHERE session_id=? AND turn_id=? AND attempt_id=? AND kind='start_turn'`)
+    .all(context.sessionId, context.flyxTurnId, context.attemptId) as Array<{ payload_json: string }>;
+  const resumes = intents.map((row) => JSON.parse(row.payload_json) as { resumeSessionId?: unknown })
+    .filter((payload) => typeof payload.resumeSessionId === "string" && payload.resumeSessionId === nativeSessionId);
+  if (resumes.length !== 1) return undefined;
+  const adopted = db.prepare(`SELECT session_id FROM native_turn_bindings WHERE native_session_id=? AND session_id<>? ORDER BY rowid LIMIT 1`)
+    .get(nativeSessionId, context.sessionId) as { session_id: string } | undefined;
+  return adopted ? { adoptedFrom: adopted.session_id } : undefined;
+}
 /** Called by the actual spawn journal after durable launching/boundary commit and before OS spawn. */
 export function saveCompatibilityLaunchArtifact(db: Database.Database, input: {
   processId: string; launchDigest: string; artifact: NativeCompatibilityArtifact; assertOwner: () => void;
@@ -172,7 +188,7 @@ export function resolveManagedNativeProvenance(db: Database.Database, context: D
     });
     if (native.length !== 1) refuse("COMPATIBILITY_ORIGINAL_NATIVE_EVENT_MISSING");
     let interaction: { row: CompatibilityInteractionAnchorRow; delivery: Array<{ kind: string; source_id: string | null }> } | undefined;
-    let reconnect: { resumeSessionId: string; establishedGeneration: number } | undefined;
+    let reconnect: { resumeSessionId: string; establishedGeneration: number } | { adoptedFrom: string } | undefined;
     if (evidence.kind === "approval") {
       // Exactly one confirmed interaction row for this attempt/native request;
       // native-ack delivery with a source id proves the answer reached the
@@ -193,7 +209,11 @@ export function resolveManagedNativeProvenance(db: Database.Database, context: D
     if (evidence.kind === "reconnect") {
       // The binding guard above already refused an absent row; the assertion
       // only satisfies narrowing the guard's never-returning helper loses.
-      reconnect = resolveCompatibilityReconnectPin(db, context, String(binding!.native_session_id));
+      reconnect = resolveCompatibilityReconnectPin(db, context, String(binding!.native_session_id))
+        // T3 resume: a native conversation another Session established (same
+        // host generation) is the same capability's evidence — an adopted
+        // conversation, not a host-restart continuation.
+        ?? resolveCompatibilityResumePin(db, context, String(binding!.native_session_id));
       if (!reconnect) return refuse("COMPATIBILITY_RECONNECT_PIN_MISSING");
     }
     const identity = JSON.parse(String(launch.identity_json)) as ProcessIdentity;

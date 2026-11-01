@@ -72,8 +72,14 @@ await mkdir(join(destination, "web"), { recursive: true, mode: 0o700 });
 
 // Offline maintenance step: clear stale owner records for this destination's
 // resource keys only when the recorded process is provably dead.
+// The Host owner lock canonicalizes resource paths (realpathSync), so the
+// pre-check must hash the identical canonical keys — on macOS `resolve()` alone
+// leaves the /tmp symlink unexpanded and the real owner records are never found.
+// `destination` itself was just recreated, so realpathSync resolves it while the
+// not-yet-created state/identity children are joined beneath the canonical root.
+const canonicalDestination = realpathSync(destination);
 const coordinationDirectory = join(tmpdir(), "flyx-owners-" + (process.getuid?.() ?? "user"));
-for (const resourceKey of ["db:" + database, "identity:" + join(destination, "identity")]) {
+for (const resourceKey of ["db:" + join(canonicalDestination, "state", "host.sqlite"), "identity:" + join(canonicalDestination, "identity")]) {
   const ownerPath = join(coordinationDirectory, createHash("sha256").update(resourceKey).digest("hex") + ".owner");
   try {
     const record = JSON.parse(readFileSync(ownerPath, "utf8"));

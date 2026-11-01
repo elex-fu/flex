@@ -52,8 +52,8 @@
       ],
       "sceneVersion": "flyx-c7-interactive-v1",
       "lastRun": {
-        "runId": "3f28cbe7-30f0-4f62-a26d-4191cfa0a888",
-        "at": "2026-10-24T16:25:04.152Z",
+        "runId": "f0080eae-42fb-499d-b59e-2117bba208ad",
+        "at": "2026-10-31T05:15:10.073Z",
         "deterministic": {
           "status": "passed",
           "completed": 10,
@@ -78,9 +78,9 @@
           "shutdown": "graceful"
         },
         "real": {
-          "status": "skipped",
+          "status": "blocked",
           "completed": 0,
-          "reasonCode": "REAL_EXECUTION_NOT_ENABLED"
+          "reasonCode": "MATRIX_PREAUTHORIZED_RUN_REQUIRED"
         },
         "result": "deterministic-verified",
         "nativeEvidence": {
@@ -100,10 +100,10 @@
         }
       },
       "evidence": {
-        "readiness": "/Users/lex/play/flyx/.flyx-evidence/sdk-0.3.220_cli-2.1.220_node-24.18.0/3f28cbe7-30f0-4f62-a26d-4191cfa0a888/readiness.json",
-        "summary": "/Users/lex/play/flyx/.flyx-evidence/sdk-0.3.220_cli-2.1.220_node-24.18.0/3f28cbe7-30f0-4f62-a26d-4191cfa0a888/summary.json",
-        "turns": "/Users/lex/play/flyx/.flyx-evidence/sdk-0.3.220_cli-2.1.220_node-24.18.0/3f28cbe7-30f0-4f62-a26d-4191cfa0a888/turns.jsonl",
-        "native": "/Users/lex/play/flyx/.flyx-evidence/sdk-0.3.220_cli-2.1.220_node-24.18.0/3f28cbe7-30f0-4f62-a26d-4191cfa0a888/native.jsonl"
+        "readiness": "/Users/lex/play/flyx/.flyx-evidence/sdk-0.3.220_cli-2.1.220_node-24.18.0/f0080eae-42fb-499d-b59e-2117bba208ad/readiness.json",
+        "summary": "/Users/lex/play/flyx/.flyx-evidence/sdk-0.3.220_cli-2.1.220_node-24.18.0/f0080eae-42fb-499d-b59e-2117bba208ad/summary.json",
+        "turns": "/Users/lex/play/flyx/.flyx-evidence/sdk-0.3.220_cli-2.1.220_node-24.18.0/f0080eae-42fb-499d-b59e-2117bba208ad/turns.jsonl",
+        "native": "/Users/lex/play/flyx/.flyx-evidence/sdk-0.3.220_cli-2.1.220_node-24.18.0/f0080eae-42fb-499d-b59e-2117bba208ad/native.jsonl"
       }
     },
     {
@@ -130,8 +130,8 @@
       ],
       "sceneVersion": "flyx-c7-interactive-v1",
       "lastRun": {
-        "runId": "scene-claude-interactive-r14",
-        "at": "2026-10-27T00:15:35.311Z",
+        "runId": "scene-claude-interactive-r20",
+        "at": "2026-10-31T05:35:22.925Z",
         "deterministic": {
           "status": "passed",
           "completed": 10,
@@ -201,10 +201,10 @@
         }
       },
       "evidence": {
-        "readiness": "/Users/lex/play/flyx/.flyx-evidence/cli-2.1.216_node-24.18.0/scene-claude-interactive-r14/readiness.json",
-        "summary": "/Users/lex/play/flyx/.flyx-evidence/cli-2.1.216_node-24.18.0/scene-claude-interactive-r14/summary.json",
-        "turns": "/Users/lex/play/flyx/.flyx-evidence/cli-2.1.216_node-24.18.0/scene-claude-interactive-r14/turns.jsonl",
-        "native": "/Users/lex/play/flyx/.flyx-evidence/cli-2.1.216_node-24.18.0/scene-claude-interactive-r14/native.jsonl"
+        "readiness": "/Users/lex/play/flyx/.flyx-evidence/cli-2.1.216_node-24.18.0/scene-claude-interactive-r20/readiness.json",
+        "summary": "/Users/lex/play/flyx/.flyx-evidence/cli-2.1.216_node-24.18.0/scene-claude-interactive-r20/summary.json",
+        "turns": "/Users/lex/play/flyx/.flyx-evidence/cli-2.1.216_node-24.18.0/scene-claude-interactive-r20/turns.jsonl",
+        "native": "/Users/lex/play/flyx/.flyx-evidence/cli-2.1.216_node-24.18.0/scene-claude-interactive-r20/native.jsonl"
       }
     },
     {
@@ -230,8 +230,8 @@
         "2026-10-24（任务 #19 真实网页 E2E）：run web-e2e-codex 10/10 真实 turn 通过（首次运行第 9 个 turn 结束后的 5s 受管停止验证超时触发 HOST_RECOVERY_REQUIRED 翻转为重跑一次通过；该 5s 终验时限对长 turn 是已观察的脆弱点），导入并激活到独立目的地 dest-codex，网页端驱动真实 Codex CLI 0.164.0 会话（thread 01a16e0c-…，含 5 次 app-server 断线自动重连）完成文本 turn，返回精确 REAL-CODEX-E2E-OK。"
       ],
       "lastRun": {
-        "runId": "scene-codex-interactive-r12",
-        "at": "2026-10-27T00:02:41.132Z",
+        "runId": "scene-codex-interactive-r17",
+        "at": "2026-10-31T09:56:48.390Z",
         "deterministic": {
           "status": "passed",
           "completed": 10,
@@ -301,10 +301,10 @@
         }
       },
       "evidence": {
-        "readiness": "/Users/lex/play/flyx/.flyx-evidence/codex-measured-runtime-pending/scene-codex-interactive-r12/readiness.json",
-        "summary": "/Users/lex/play/flyx/.flyx-evidence/codex-measured-runtime-pending/scene-codex-interactive-r12/summary.json",
-        "turns": "/Users/lex/play/flyx/.flyx-evidence/codex-measured-runtime-pending/scene-codex-interactive-r12/turns.jsonl",
-        "native": "/Users/lex/play/flyx/.flyx-evidence/codex-measured-runtime-pending/scene-codex-interactive-r12/native.jsonl"
+        "readiness": "/Users/lex/play/flyx/.flyx-evidence/codex-measured-runtime-pending/scene-codex-interactive-r17/readiness.json",
+        "summary": "/Users/lex/play/flyx/.flyx-evidence/codex-measured-runtime-pending/scene-codex-interactive-r17/summary.json",
+        "turns": "/Users/lex/play/flyx/.flyx-evidence/codex-measured-runtime-pending/scene-codex-interactive-r17/turns.jsonl",
+        "native": "/Users/lex/play/flyx/.flyx-evidence/codex-measured-runtime-pending/scene-codex-interactive-r17/native.jsonl"
       }
     }
   ],

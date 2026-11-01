@@ -229,8 +229,11 @@ async function runTurn(client, { layer, index, prompt, scenario = "turn", comman
       // Codex turns routinely run 2-3 minutes under backend load and its
       // model stream retries ("Reconnecting... n/5") can delay the first
       // disk-writing tool call well past a minute; the card wait must cover
-      // the full turn budget, not just the median turn.
-      const request = await client.waitEvent(approvalCardEvent(turnId), 300_000);
+      // the full turn budget, not just the median turn. r13/r14 (2026-10-31,
+      // gpt-6-luna at reasoning effort max) observed the first approval card
+      // at +360s — 60s past the previous 300s bound — while the second same
+      // prompt arrived at ~175s, so the bound tracks the cold first turn.
+      const request = await client.waitEvent(approvalCardEvent(turnId), 600_000);
       const card = request.payload ?? {};
       const approvalId = approvalIdOf(card);
       if (!approvalId) throw coded("APPROVAL_ID_MISSING");
@@ -257,7 +260,11 @@ async function runTurn(client, { layer, index, prompt, scenario = "turn", comman
       const interrupt = await client.call("session.interrupt", {}, randomUUID());
       if (!interrupt.ok) throw coded(interrupt.error?.code ?? "INTERRUPT_REQUEST_FAILED");
     }
-    const terminal = await client.waitTerminal(turnId, layer === "real" ? 300_000 : 30_000);
+    // Same cold-turn tail-latency class as the approval card wait above:
+    // r16 (2026-10-31) saw the second approval card arrive at ~489s while the
+    // terminal budget was still 300s, so align the real-layer terminal wait
+    // with the widened card budget instead of the median turn.
+    const terminal = await client.waitTerminal(turnId, layer === "real" ? 600_000 : 30_000);
     record.terminalType = terminal.type;
     record.result = scenario === "interrupt" ? terminal.type === "turn.cancelled" ? "passed" : "failed" : terminal.type === "turn.completed" ? "passed" : "failed";
   } catch (error) {

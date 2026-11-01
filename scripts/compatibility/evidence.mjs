@@ -190,7 +190,7 @@ export function parseNativeEvidence(text, { runId, provider, host, entryDigest, 
 
 export function nativeCounts(records) {
   return Object.fromEntries(["turn", "approval", "question", "interrupt", "stop", "reconnect", "recovery", "rewind"].map((kind) => [
-    kind, new Set(records.filter((record) => record.kind === kind && record.result === "passed").map((record) => kind === "approval" ? record.nativeSessionIdHash + ":" + record.nativeRequestIdHash : record.provider === "claude" && record.nativeResultIdHash ? record.nativeSessionIdHash + ":" + record.nativeResultIdHash : record.nativeTurnIdHash ? record.nativeSessionIdHash + ":" + record.nativeTurnIdHash : record.attemptIdHash)).size,
+    kind, new Set(records.filter((record) => record.kind === kind && record.result === "passed").map((record) => kind === "approval" ? record.attemptIdHash + ":" + record.nativeSessionIdHash + ":" + record.nativeRequestIdHash : record.provider === "claude" && record.nativeResultIdHash ? record.nativeSessionIdHash + ":" + record.nativeResultIdHash : record.nativeTurnIdHash ? record.nativeSessionIdHash + ":" + record.nativeTurnIdHash : record.attemptIdHash)).size,
   ]));
 }
 export function environmentMatches(combo, observed) {

@@ -9,8 +9,17 @@ export type CheckpointPreviewContext = CheckpointContext & { actorId: string; ac
 export type LeaseSuccession = { previous: CheckpointLease; current: CheckpointLease };
 export type CheckpointPreviewOptions = {
   checkpoints: CheckpointService;
-  /** Checks current scope/actor and reads authoritative revision/native/epoch/lease state. */
+  /** Checks current scope/actor and reads authoritative revision/native/epoch/lease state. Opens one in-flight preview reservation per RPC. */
   resolveContext: (sessionId: string, actorId: string) => CheckpointPreviewContext | Promise<CheckpointPreviewContext>;
+  /**
+   * Authoritative re-read used for every mid-RPC revalidation: the second resolve inside createPreview and both
+   * resolves inside validatePlan (validatePlan only ever runs inside an already-acquired revert, where the durable
+   * operation gate holds the checkout). Unlike resolveContext it must NOT open a new in-flight preview reservation:
+   * a preview RPC is bracketed by exactly one begin (the initial resolve in createPreview) and one finish
+   * (previewCreated/previewAborted), and revert RPCs are bracketed by their own accepted-operation lease — so any
+   * additional begin would leak the in-flight counter and permanently block checkpoint lease release.
+   */
+  resolveCurrent?: (sessionId: string, actorId: string) => CheckpointPreviewContext | Promise<CheckpointPreviewContext>;
   /** Trusted lease-manager proof of predecessor identity and absence of intervening writers. Never accept this from an RPC payload. */
   verifyLeaseSuccession?: (succession: LeaseSuccession) => boolean | Promise<boolean>;
   now?: () => Date; ttlMs?: number; pageBytes?: number;
@@ -41,7 +50,7 @@ export class CheckpointPreviewService {
     for (const item of unsupported) if (item.path && !actions.some((action) => action.path === item.path && action.action === "unsupported")) {
       actions.push({ fileId: digest(`unsupported\0${item.path}\0${item.reason}`), path: item.path, layer: "workspace", action: "unsupported", reason: item.reason });
     }
-    const authoritative = await this.resolve(input.sessionId, input.actorId);
+    const authoritative = await this.recheck(input.sessionId, input.actorId);
     this.sameContext(context, authoritative);
     if (current.status === "complete") {
       const sampled = await this.options.checkpoints.driver(context.workspaceId).fingerprint(current.entries.map((entry) => entry.path));
@@ -68,7 +77,7 @@ export class CheckpointPreviewService {
   async validatePlan(input: { sessionId: string; actorId: string; planId: string; leaseSuccession?: LeaseSuccession }): Promise<{ plan: CheckpointPreviewPlan; target: CheckpointManifest; current: CheckpointManifest; context: CheckpointPreviewContext }> {
     const plan = this.options.checkpoints.store.getPreview(input.planId, input.sessionId, input.actorId); this.live(plan);
     if (plan.unsupported.length || plan.actions.some((action) => action.action === "unsupported")) throw new CheckpointError("CAPTURE_UNAVAILABLE", "Preview contains unsupported restore actions");
-    const context = await this.resolve(input.sessionId, input.actorId);
+    const context = await this.recheck(input.sessionId, input.actorId);
     if (context.activeTurnId || context.workspaceId !== plan.workspaceId || context.sessionRevision !== plan.expectedSessionRevision || context.epoch !== plan.epoch ||
       context.runtimeGeneration !== plan.runtimeGeneration || bindingDigest(context.nativeHandle) !== plan.nativeHandleBinding) {
       throw new CheckpointError("PLAN_STALE", "Session or runtime binding changed after preview");
@@ -91,11 +100,17 @@ export class CheckpointPreviewService {
       throw new CheckpointError("PLAN_STALE", "Workspace, index or HEAD changed after preview");
     }
     this.live(plan); await this.options.checkpoints.assertLease(context);
-    this.sameContext(context, await this.resolve(input.sessionId, input.actorId));
+    this.sameContext(context, await this.recheck(input.sessionId, input.actorId));
     return { plan, target, current, context };
   }
   private async resolve(sessionId: string, actorId: string): Promise<CheckpointPreviewContext> {
     const context = await this.options.resolveContext(sessionId, actorId);
+    if (context.sessionId !== sessionId || context.actorId !== actorId) throw new CheckpointError("PLAN_SCOPE_MISMATCH", "Preview resolver returned a different resource or actor");
+    await this.options.checkpoints.assertLease(context); return context;
+  }
+  /** Mid-RPC revalidation read: authoritative, but never opens a second in-flight preview reservation. */
+  private async recheck(sessionId: string, actorId: string): Promise<CheckpointPreviewContext> {
+    const context = await (this.options.resolveCurrent ?? this.options.resolveContext)(sessionId, actorId);
     if (context.sessionId !== sessionId || context.actorId !== actorId) throw new CheckpointError("PLAN_SCOPE_MISMATCH", "Preview resolver returned a different resource or actor");
     await this.options.checkpoints.assertLease(context); return context;
   }

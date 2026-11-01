@@ -112,4 +112,28 @@ describe("persistent preview-only revert plans", { timeout: 30_000 }, () => {
     expect(page.files).toContainEqual(expect.objectContaining({ path: "tracked.txt", action: "unsupported", reason: "index_conflict" }));
     await expect(value.preview.validatePlan({ sessionId: context.sessionId, actorId: context.actorId, planId: page.planId })).rejects.toMatchObject({ code: "CAPTURE_UNAVAILABLE" });
   });
+  it("never opens a second in-flight reservation: revalidation resolves through resolveCurrent only", async () => {
+    const value = await fixture(); const context = value.getContext(); const target = await value.service.captureBefore(context);
+    await writeFile(join(value.root, "tracked.txt"), "changed\n");
+    const begins: string[] = [], rechecks: string[] = [];
+    const preview = new CheckpointPreviewService({ checkpoints: value.service, now: () => value.clock.now,
+      resolveContext: (sessionId, actorId) => { begins.push(sessionId); return structuredClone(value.getContext()); },
+      resolveCurrent: (sessionId, actorId) => { rechecks.push(sessionId); return structuredClone(value.getContext()); } });
+    const page = await preview.createPreview({ sessionId: context.sessionId, actorId: context.actorId, checkpointId: target.checkpointId, expectedSessionRevision: context.sessionRevision });
+    expect(begins).toEqual([context.sessionId]); expect(rechecks).toEqual([context.sessionId]);
+    await preview.validatePlan({ sessionId: context.sessionId, actorId: context.actorId, planId: page.planId });
+    // validatePlan runs inside an already-acquired revert and must not open any reservation
+    // (one recheck in createPreview plus two in validatePlan).
+    expect(begins).toEqual([context.sessionId]); expect(rechecks).toEqual([context.sessionId, context.sessionId, context.sessionId]);
+  });
+  it("falls back to the reserving resolver when no resolveCurrent is supplied", async () => {
+    const value = await fixture(); const context = value.getContext(); const target = await value.service.captureBefore(context);
+    await writeFile(join(value.root, "tracked.txt"), "changed\n");
+    const reads: string[] = [];
+    const preview = new CheckpointPreviewService({ checkpoints: value.service, now: () => value.clock.now,
+      resolveContext: (sessionId) => { reads.push(sessionId); return structuredClone(value.getContext()); } });
+    const page = await preview.createPreview({ sessionId: context.sessionId, actorId: context.actorId, checkpointId: target.checkpointId, expectedSessionRevision: context.sessionRevision });
+    await preview.validatePlan({ sessionId: context.sessionId, actorId: context.actorId, planId: page.planId });
+    expect(reads).toEqual([context.sessionId, context.sessionId, context.sessionId, context.sessionId]);
+  });
 });

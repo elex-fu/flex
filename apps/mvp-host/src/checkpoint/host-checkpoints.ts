@@ -67,7 +67,11 @@ export type HostCheckpointsOptions = {
   views: Pick<HostViews, "store" | "content" | "projector">;
   /** Must synchronously recheck current device revocation and Session scope inside Engine commits. */
   authorizeSession(sessionId: string, actorId: string, scope: CheckpointScope): void;
-  runtimeState(sessionId: string, actorId: string, purpose: "preview" | "revert"): CheckpointRuntimeState | Promise<CheckpointRuntimeState>;
+  /**
+   * Purpose `preview` opens the RPC's single in-flight preview reservation; `revalidate` is the mid-RPC
+   * re-read and must never open one; `revert` is the revert-service acquisition read.
+   */
+  runtimeState(sessionId: string, actorId: string, purpose: "preview" | "revalidate" | "revert"): CheckpointRuntimeState | Promise<CheckpointRuntimeState>;
   leaseForContext(context: CheckpointContext): WorkspaceLease;
   captureStateFor(intent: ExecutionIntentRow, dispatch: DispatchContext, lease: WorkspaceLease): Omit<CheckpointRuntimeState, "lease">;
   previewAborted?(sessionId: string, actorId: string): void;
@@ -166,6 +170,7 @@ export class HostCheckpoints {
       ...(options.now ? { now: options.now } : {}),
     });
     this.previews = new CheckpointPreviewService({ checkpoints: this.checkpoints, resolveContext: (id, actor) => this.resolveContext(id, actor, "session:read"),
+      resolveCurrent: (id, actor) => this.resolveContext(id, actor, "session:read", true),
       ...(options.revert?.verifyLeaseSuccession ? { verifyLeaseSuccession: options.revert.verifyLeaseSuccession } : {}), ...(options.now ? { now: options.now } : {}),
     });
     const ports = options.revert;
@@ -324,9 +329,9 @@ export class HostCheckpoints {
     if (resource.workspace.workspaceId !== context.workspaceId) throw new CheckpointError("CHECKPOINT_SCOPE_MISMATCH", "Lease belongs to another Session");
     this.assertActualLease(this.options.leaseForContext(context), context.workspaceId, context.lease);
   }
-  private async resolveContext(sessionId: string, actorId: string, scope: CheckpointScope = "session:write"): Promise<CheckpointPreviewContext> {
+  private async resolveContext(sessionId: string, actorId: string, scope: CheckpointScope = "session:write", recheck = false): Promise<CheckpointPreviewContext> {
     this.authorize(sessionId, actorId, scope);
-    const state = await this.options.runtimeState(sessionId, actorId, scope === "session:read" ? "preview" : "revert"); this.assertOpen();
+    const state = await this.options.runtimeState(sessionId, actorId, recheck ? "revalidate" : scope === "session:read" ? "preview" : "revert"); this.assertOpen();
     this.authorize(sessionId, actorId, scope);
     const resource = this.resource(sessionId), session = this.options.store.getSession(sessionId)!;
     if (scope === "session:read" && session.recoveryState === "blocked") throw new CheckpointError("RECOVERY_BLOCKED", "Preview waits for workspace recovery");

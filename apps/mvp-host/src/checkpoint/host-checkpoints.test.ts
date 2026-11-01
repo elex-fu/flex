@@ -59,6 +59,7 @@ async function fixture(input: { revert?: boolean; verified?: boolean; helper?: s
   store.createDevice({ id: "device-2", hostId: "host-1", platform: "test", credentialKind: "browser-session", credentialRevision: 1, scopes: ["session:read", "session:write"], createdAt: new Date().toISOString() });
   let lease = WorkspaceLease.acquire({ workspace: root, owner, operationId: "real-checkout-lease" }); cleanups.push(() => lease.release());
   let actorAllowed = true, currentNativeHandle: unknown = nativeHandle, runtimeGeneration = 1;
+  const purposes: string[] = [];
   const authorize = vi.fn((id: string, actor: string, _scope: string) => { if (!actorAllowed || !["device-1", "device-2"].includes(actor) || id !== session.sessionId) throw Object.assign(new Error("private authorization detail"), { code: "SCOPE_REQUIRED" }); });
   const currentContext = (): CheckpointPreviewContext => ({ sessionId: session.sessionId, actorId: "device-1", workspaceId: session.workspaceId, lease: { workspaceId: session.workspaceId, leaseId: lease.operationId, generation: owner.generation }, sessionRevision: store.getSession(session.sessionId)!.revision, epoch: views.projector.activeEpoch(session.sessionId)!.epoch, runtimeGeneration, nativeHandle: currentNativeHandle });
   const nativeCalls: NativeRevertRequest[] = [], proofs = new Map<string, NativeRevertProof>();
@@ -99,7 +100,7 @@ async function fixture(input: { revert?: boolean; verified?: boolean; helper?: s
     verifiedNativeCapabilities: async () => input.verified ? [{ kind: "conversation-rewind", evidenceId: "actual-test-version-evidence", driverVersion: "fixture-native-v1", verifiedVersion: "fixture-native-v1" }] : [],
   };
   const options: HostCheckpointsOptions = { store, owner, registry, workspaces, views, authorizeSession: authorize, runGit: rawHostCheckpointGitRunner(),
-    runtimeState: () => ({ lease, runtimeGeneration, nativeHandle: currentNativeHandle }), leaseForContext: () => lease,
+    runtimeState: (_id, _actor, purpose) => { purposes.push(purpose); return { lease, runtimeGeneration, nativeHandle: currentNativeHandle }; }, leaseForContext: () => lease,
     captureStateFor: () => ({ runtimeGeneration, nativeHandle: currentNativeHandle }),
     ...(input.revert ? { revert: ports, restoreOptions: { spawnHelper: managedSpawn, runGit: rawCheckpointGitRunner(), onSpawn: spawn, onExit: exit, ...(input.helper ? { pythonExecutable: input.helper } : {}) } } : {}),
   };
@@ -116,7 +117,7 @@ async function fixture(input: { revert?: boolean; verified?: boolean; helper?: s
   };
   const worker = new ExecutionWorker(new ExecutionStore(store), new RuntimeRegistry(), { owner: { id: owner.ownerId, generation: owner.generation }, revalidateDevice: (intent) => authorize(intent.sessionId, intent.authSubjectId, "session:write"), assertWriteReady: () => assertRestoreWriteReady(store.db), onStartOutcome: () => {}, onControlResult: () => {}, drainIngestion: async () => {}, failed: (error) => { throw error; } });
   cleanups.push(() => worker.seal()); host.bindWorker(worker);
-  return { root, owner, store, catalog, registry, views, workspaces, session, second, host, options, ports, projectSuccess, runtimeFactory, nativeCalls, spawn, exit, authorize, rpc, rpcContext, capture, currentContext, targetAndPreview, worker,
+  return { root, owner, store, catalog, registry, views, workspaces, session, second, host, options, ports, projectSuccess, runtimeFactory, nativeCalls, spawn, exit, authorize, rpc, rpcContext, capture, currentContext, targetAndPreview, worker, purposes,
     setLease: (value: WorkspaceLease) => { lease = value; }, setActorAllowed: (value: boolean) => { actorAllowed = value; }, setNative: (value: unknown) => { currentNativeHandle = value; }, setRuntimeGeneration: (value: number) => { runtimeGeneration = value; }, setTimeout: (value: boolean) => { timeout = value; } };
 }
 
@@ -281,6 +282,24 @@ describe("owned checkpoint production factory and RPC", { timeout: 20_000 }, () 
     expect(f.worker.scan()).toBe(1); await f.worker.drainDispatch();
     const completed = CheckpointRevertOperationSchema.parse(await f.rpc("checkpoint.getRevertOperation", { sessionId: f.session.sessionId, operationId: accepted.operationId }));
     expect(completed.status).toBe("completed"); expect(f.nativeCalls).toHaveLength(1); expect(f.projectSuccess).toHaveBeenCalledTimes(1);
+  });
+  it("opens exactly one in-flight preview reservation per RPC: mid-RPC revalidation uses the revalidate purpose", async () => {
+    // Production maps only the `preview` purpose to beginCheckpointPreview; previewCreated/previewAborted
+    // finish exactly one. A second reserving resolve would leak the in-flight counter and permanently
+    // block checkpoint lease release (startTurn WORKSPACE_BUSY until Host restart).
+    const f = await fixture({ revert: true, verified: true });
+    f.purposes.length = 0;
+    const { page } = await f.targetAndPreview();
+    expect(f.purposes.filter((purpose) => purpose === "preview")).toHaveLength(1);
+    expect(f.purposes).toContain("revalidate");
+    const command = { sessionId: f.session.sessionId, commandId: "single-reservation", planId: page.planId, expectedSessionRevision: page.expectedSessionRevision, confirmation: true };
+    const accepted = CheckpointRevertOperationSchema.parse(await f.rpc("checkpoint.executeRevert", command, command.commandId));
+    expect(f.worker.scan()).toBe(1); await f.worker.drainDispatch();
+    const completed = CheckpointRevertOperationSchema.parse(await f.rpc("checkpoint.getRevertOperation", { sessionId: f.session.sessionId, operationId: accepted.operationId }));
+    expect(completed.status).toBe("completed");
+    // The full revert flow (accept + worker run) still never opened a second reservation.
+    expect(f.purposes.filter((purpose) => purpose === "preview")).toHaveLength(1);
+    expect(f.purposes.filter((purpose) => purpose === "revalidate").length).toBeGreaterThanOrEqual(3);
   });
   it("accepts V2 command, receipt, journal and original dispatch together, then runs through actual Worker and atomic Timeline epoch", async () => {
     const f = await fixture({ revert: true, verified: true }); expect((await f.host.capabilitiesForSession(f.session.sessionId, "device-1")).capabilities).toEqual([CHECKPOINT_DIFF_CAPABILITY, CHECKPOINT_REVERT_CAPABILITY]);

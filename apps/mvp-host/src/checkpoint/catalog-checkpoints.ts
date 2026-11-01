@@ -23,7 +23,9 @@ export async function createCatalogCheckpoints(catalog: HostCatalog, views: Host
     authorizeSession: (sessionId, actorId, scope) => catalog.assertActorSession(actorId, sessionId, scope),
     runGit: runner?.checkpointGitRunner() ?? (async () => { throw new Error("MANAGED_GIT_BACKEND_UNAVAILABLE"); }),
     runtimeState: async (sessionId, actorId, purpose) => {
-      const host = runtime(sessionId), lease = await host.ensureCheckpointLease({ actorId, purpose });
+      // Only the `preview` purpose may open an in-flight reservation: `revalidate` re-reads an
+      // already-reserved checkout mid-RPC and a second begin would leak the in-flight counter.
+      const host = runtime(sessionId), lease = await host.ensureCheckpointLease({ actorId, purpose: purpose === "preview" ? "preview" : "revert" });
       if (purpose === "preview") host.beginCheckpointPreview(lease.operationId, actorId);
       const generation = (catalog.store.db.prepare("SELECT COALESCE(MAX(generation),0) AS generation FROM turns WHERE session_id=?").get(sessionId) as { generation: number }).generation;
       return { lease, runtimeGeneration: generation, nativeHandle: catalog.registry.resolve(sessionId).session.nativeHandle };

@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { chmod, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { parseArgs, parseNativeEvidence, parseReadiness, readReadiness, evaluateVerification, nativeCounts, digest, canonicalJson, verifySignedPayload, compatibilitySceneCommandIds, sceneSegments, sceneCommandCount, SCENE_REGISTRY, SCENE_NAMES } from "./evidence.mjs";
+import { parseArgs, parseNativeEvidence, parseReadiness, readReadiness, evaluateVerification, nativeCounts, digest, canonicalJson, verifySignedPayload, compatibilitySceneCommandIds, sceneSegments, sceneCommandCount, SCENE_REGISTRY, SCENE_NAMES, SCENE_STEER_PROMPT, SCENE_STEER_RESULT, STEER_SCENE_VERSION } from "./evidence.mjs";
 import { openClient, RpcClient, approvalCardEvent, approvalIdOf, approvalVersionOf } from "./run-matrix.mjs";
 
 const h = (character) => character.repeat(64);
@@ -66,8 +66,9 @@ test("fixture/local terminal events and stale native runs cannot qualify as real
   assert.equal(result.nativeComplete, false);
 });
 test("full promotion requires current native turn approval interrupt recovery plus matching runtime", () => {
-  const native = parseNativeEvidence(["turn", "approval", "interrupt", "recovery"].map((kind) => JSON.stringify(record(kind))).join("\n"), expected);
-  const input = { combo, deterministic: passed, real: passed, observed, native, requirements };
+  const turns = Array.from("0123456789", (index) => record("turn", { nativeResultIdHash: h(index) }));
+  const native = parseNativeEvidence([...turns, ...["approval", "interrupt", "recovery"].map((kind) => record(kind))].map(JSON.stringify).join("\n"), expected);
+  const input = { combo, deterministic: passed, real: { ...passed, completed: 10 }, observed, native, requirements };
   assert.equal(evaluateVerification(input).currentVerification, "fully-verified");
   for (const missing of ["approval", "interrupt", "recovery"]) assert.equal(evaluateVerification({ ...input, native: { records: native.records.filter((record) => record.kind !== missing), invalid: 0 } }).currentVerification, "deterministic-verified");
   assert.equal(evaluateVerification({ ...input, observed: { ...observed, nodeVersion: "22.0.0" } }).currentVerification, "deterministic-verified");
@@ -179,9 +180,11 @@ test("production readiness binds current run, build, identity, and age", () => {
 });
 test("canonical signatures reject tampering and old unsigned evidence; basic scope publishes only proved capabilities", () => {
   assert.equal(canonicalJson({ b: 1, a: { d: 2, c: 3 } }), canonicalJson({ a: { c: 3, d: 2 }, b: 1 }));
-  const native = parseNativeEvidence(JSON.stringify(record("turn")), expected);
-  assert.equal(native.records.length, 1);
-  const result = evaluateVerification({ combo: { ...combo, capabilities: ["turn"], status: "fully-verified" }, deterministic: passed, real: passed, observed, native,
+  const native = parseNativeEvidence(Array.from({ length: 10 }, (_, index) => JSON.stringify(record("turn", {
+    nativeResultIdHash: h(String(index)), attemptIdHash: h(String(index)),
+  }))).join("\n"), expected);
+  assert.equal(native.records.length, 10);
+  const result = evaluateVerification({ combo: { ...combo, capabilities: ["turn"], status: "fully-verified" }, deterministic: passed, real: { status: "passed", completed: 10 }, observed, native,
     requirements: { deterministic: { turns: 1 }, real: { turns: 1 } } });
   assert.equal(result.currentVerification, "fully-verified");
   assert.equal(result.capabilities.recovery, undefined);
@@ -192,8 +195,8 @@ test("canonical signatures reject tampering and old unsigned evidence; basic sco
 });
 
 test("scene registry mirror: registered scenes, segment order, and per-scene command families", () => {
-  assert.deepEqual([...SCENE_NAMES.keys()].sort(), ["approval", "basic", "interactive", "interrupt", "reconnect", "resume"]);
-  assert.equal(SCENE_REGISTRY.size, 6);
+  assert.deepEqual([...SCENE_NAMES.keys()].sort(), ["approval", "basic", "interactive", "interrupt", "reconnect", "recovery", "recovery-readback", "resume", "steer"]);
+  assert.equal(SCENE_REGISTRY.size, 9);
   assert.equal(sceneSegments("flyx-c99-unknown-v1"), undefined);
   assert.deepEqual(sceneSegments("flyx-c4-approval-v1").map((segment) => segment.id), ["basic", "approval"]);
   assert.deepEqual(sceneSegments("flyx-c7-interactive-v1").map((segment) => segment.id), ["basic", "approval", "interrupt", "reconnect"]);
@@ -201,6 +204,11 @@ test("scene registry mirror: registered scenes, segment order, and per-scene com
   assert.equal(sceneCommandCount("flyx-c3-basic-v1"), 10);
   assert.equal(sceneCommandCount("flyx-c7-interactive-v1"), 14);
   assert.equal(sceneCommandCount("flyx-c8-resume-v1"), 11);
+  assert.equal(sceneCommandCount("flyx-c9-recovery-v1"), 13);
+  assert.equal(sceneCommandCount("flyx-c9-recovery-v2"), 10);
+  assert.equal(sceneSegments("flyx-c9-recovery-v2")[1].repetitions, 3);
+  assert.deepEqual(sceneSegments(STEER_SCENE_VERSION).map((segment) => segment.id), ["basic", "approval", "steer"]);
+  assert.equal(sceneCommandCount(STEER_SCENE_VERSION), 13);
   assert.equal(sceneCommandCount("flyx-c99-unknown-v1"), 0);
   // The legacy c3 family keeps its pre-registry shape byte-for-byte.
   const legacy = compatibilitySceneCommandIds("flyx-c3-basic-v1", "run-1");
@@ -215,6 +223,7 @@ test("scene registry mirror: registered scenes, segment order, and per-scene com
   const resume = compatibilitySceneCommandIds("flyx-c8-resume-v1", "run-1");
   assert.ok(resume.every((id) => /^compat-[a-f0-9]{32}-(basic|resume)-\d+$/.test(id)));
   assert.equal(resume.filter((id) => id.includes("-resume-")).length, 1);
+  assert.equal(compatibilitySceneCommandIds("flyx-c9-recovery-v1", "run-1").filter((id) => id.includes("-recovery-")).length, 3);
   assert.throws(() => compatibilitySceneCommandIds("flyx-c99-unknown-v1", "run-1"), /MATRIX_SCENE_UNSUPPORTED/);
 });
 
@@ -242,15 +251,51 @@ test("scene-aware verification: reconnect scenes demand reconnect evidence, inte
   // A single approval observation is not enough: the scene demands two.
   const oneApproval = scene(interactiveRecords.filter((value) => !(value.kind === "approval" && value.nativeRequestIdHash === h("2"))), "flyx-c7-interactive-v1");
   assert.equal(evaluateVerification({ ...interactiveInput, native: oneApproval }).currentVerification, "deterministic-verified");
+  assert.equal(evaluateVerification({ ...interactiveInput, native: oneApproval, requirements: { ...sceneRequirements, real: { turns: 1, approvals: 1 } } }).currentVerification, "deterministic-verified");
+  assert.equal(evaluateVerification({ ...interactiveInput, requirements: { ...sceneRequirements, real: { approvals: 3 } } }).currentVerification, "deterministic-verified");
   // T3 resume scene: the adoption record (reconnect kind, NATIVE_RESUME_ADOPTED)
   // is the scene's continuity evidence on top of its turns. (Single-character
   // turn indexes: the fixture h() is repeat-based, so two-digit indexes would
   // exceed the 64-char hash shape and invalidate the record.)
   const resumeRecords = [Array.from("0123456789a", (character) => turn(character, "flyx-c8-resume-v1")),
     record("reconnect", { sceneVersion: "flyx-c8-resume-v1", nativeEvent: "turn/completed", evidenceCode: "NATIVE_RESUME_ADOPTED" })].flat();
-  const dbgParsed = scene(resumeRecords, "flyx-c8-resume-v1"); console.error("DBG records=" + dbgParsed.records.length + " invalid=" + dbgParsed.invalid + " kinds=" + JSON.stringify(dbgParsed.records.map(r=>r.kind))); const resumeInput = { combo: { ...combo, capabilities: ["turn", "reconnect"] }, deterministic: layers10, real: layers10, observed, native: scene(resumeRecords, "flyx-c8-resume-v1"), requirements: sceneRequirements, sceneVersion: "flyx-c8-resume-v1" };  assert.equal(evaluateVerification(resumeInput).currentVerification, "fully-verified");
+  const resumeInput = { combo: { ...combo, capabilities: ["turn", "reconnect"] }, deterministic: layers10, real: layers10, observed, native: scene(resumeRecords, "flyx-c8-resume-v1"), requirements: sceneRequirements, sceneVersion: "flyx-c8-resume-v1" };
+  assert.equal(evaluateVerification(resumeInput).currentVerification, "fully-verified");
   const withoutAdoption = scene(resumeRecords.filter((value) => value.kind !== "reconnect"), "flyx-c8-resume-v1");
   assert.equal(evaluateVerification({ ...resumeInput, native: withoutAdoption }).currentVerification, "deterministic-verified");
+
+  const recoveryVersion = "flyx-c9-recovery-v1";
+  const recoveryRecords = [...Array.from({ length: 10 }, (_, index) => turn(index, recoveryVersion)),
+    ...["a", "b", "c"].map((key) => record("recovery", { sceneVersion: recoveryVersion,
+      attemptIdHash: h(key), nativeTurnIdHash: h(key), nativeResultIdHash: undefined,
+      nativeEvent: "inspect", evidenceCode: "NATIVE_HISTORY_INSPECT_VERIFIED" }))];
+  const recoveryInput = { ...input, combo: { ...combo, capabilities: ["turn", "recovery"] }, sceneVersion: recoveryVersion,
+    native: scene(recoveryRecords, recoveryVersion), requirements: { ...sceneRequirements, real: { recoveries: 1 } } };
+  assert.equal(evaluateVerification(recoveryInput).currentVerification, "fully-verified");
+  assert.equal(evaluateVerification({ ...recoveryInput, native: scene(recoveryRecords.slice(0, -1), recoveryVersion) }).currentVerification, "deterministic-verified");
+});
+
+test("steer promotion requires original terminal proof and same-run approval evidence in isolated Codex scope", () => {
+  const artifact = { ...observed, executablePath: "/resolved/codex", adapterId: "codex-app-server" };
+  const parseOptions = { ...expected, provider: "codex", artifact, domain: "isolated-real", sceneVersion: STEER_SCENE_VERSION };
+  const authorizedRecord = { provider: "codex", artifact, domain: "isolated-real", sceneVersion: STEER_SCENE_VERSION,
+    nativeTurnIdHash: h("c"), provenance: { provider: "codex", attemptIdHash: h("a"), launchRecordDigest: h("1"), nativeObservationDigest: h("2"),
+      stopRecordDigest: h("3"), executableDigest: artifact.executableDigest, runtimeDigest: artifact.runtimeDigest, configFingerprint: artifact.configFingerprint,
+      supervisionContractId: artifact.supervisionContractId } };
+  const steerRecord = { ...authorizedRecord, nativeEvent: "turn/steer", evidenceCode: "NATIVE_STEER_VERIFIED" };
+  const native = (...records) => parseNativeEvidence(records.map(JSON.stringify).join("\n"), parseOptions);
+  const steer = record("steer", steerRecord);
+  assert.equal(native(steer).invalid, 0);
+  assert.equal(native(record("steer", { ...steerRecord, provenance: { ...steerRecord.provenance, stopRecordDigest: undefined } })).invalid, 1);
+  assert.equal(parseNativeEvidence(JSON.stringify(record("steer", { ...steerRecord, domain: "fixture" })), { ...parseOptions, domain: "fixture" }).invalid, 1);
+  const baseline = record("turn", { ...authorizedRecord, nativeEvent: "turn/completed" });
+  const input = { combo: { ...combo, provider: "codex", capabilities: ["turn", "approval", "steer"], codexCliVersion: artifact.cliVersion }, deterministic: passed,
+    real: { status: "passed", completed: 10 }, observed: artifact, requirements: { deterministic: { turns: 1 } }, sceneVersion: STEER_SCENE_VERSION };
+  const others = Array.from({ length: 9 }, (_, index) => record("turn", { ...authorizedRecord, nativeTurnIdHash: digest(index) }));
+  const approvals = ["1", "2"].map((key) => record("approval", { ...authorizedRecord, nativeRequestIdHash: h(key), nativeEvent: "item/commandExecution/requestApproval" }));
+  assert.equal(evaluateVerification({ ...input, native: native(...others, ...approvals, baseline, steer) }).currentVerification, "fully-verified");
+  assert.equal(evaluateVerification({ ...input, native: native(...others, approvals[0], baseline, steer) }).currentVerification, "deterministic-verified");
+  assert.equal(evaluateVerification({ ...input, native: native(...others, ...approvals, record("turn", { ...authorizedRecord, nativeTurnIdHash: h("5") }), steer) }).currentVerification, "deterministic-verified");
 });
 
 // The script-side registry must never drift from the built host registry
@@ -262,6 +307,8 @@ test("script scene registry matches the built dist registry when present", async
   let module;
   try { module = await import("file://" + distPath); } catch { module = undefined; }
   if (!module) return; // dist registry not built yet (task #27 rebuilds it)
+  assert.equal(module.COMPATIBILITY_SCENE_STEER_PROMPT, SCENE_STEER_PROMPT);
+  assert.equal(module.COMPATIBILITY_SCENE_STEER_RESULT, SCENE_STEER_RESULT);
   assert.deepEqual([...module.SCENE_REGISTRY.keys()].sort(), [...SCENE_REGISTRY.keys()].sort());
   for (const [sceneVersion, segments] of SCENE_REGISTRY) {
     const distSegments = module.SCENE_REGISTRY.get(sceneVersion);

@@ -51,6 +51,11 @@ export const SCENE_APPROVAL_PROMPT = "在当前工作区创建文件 approval-sc
 export const SCENE_APPROVAL_PROMPT_2 = "在当前工作区创建文件 approval-scene.txt，内容为 DENIED，然后回复 DONE，不要做任何其他事";
 export const SCENE_INTERRUPT_PROMPT = "从 1 数到 50，每数一个数字就输出一次，不要做任何其他事";
 export const SCENE_RESUME_PROMPT = "我们之前的对话里我让你回复什么？只回复那两个字，不要做任何其他事";
+export const SCENE_RECOVERY_PROMPT = "仅回复 RECOVERY_OK，不要执行工具或修改文件";
+export const STEER_SCENE_VERSION = "flyx-c10-steer-v1";
+export const SCENE_STEER_START = "Text-only control test. Without using tools, write 150 words about blank paper. Follow a subsequent instruction if one arrives.";
+export const SCENE_STEER_RESULT = "FLYX_STEER_VERIFIED";
+export const SCENE_STEER_PROMPT = `Change of plan. Your entire final answer must be exactly ${SCENE_STEER_RESULT}. Do not use tools.`;
 const BASIC_SEGMENT = Object.freeze({ id: "basic", prompt: SCENE_BASIC_PROMPT, repetitions: 10, commandCount: 10, capability: "turn" });
 const APPROVAL_SEGMENT = Object.freeze({ id: "approval", prompt: SCENE_APPROVAL_PROMPT, prompts: Object.freeze([SCENE_APPROVAL_PROMPT, SCENE_APPROVAL_PROMPT_2]), repetitions: 2, commandCount: 2, capability: "approval" });
 const INTERRUPT_SEGMENT = Object.freeze({ id: "interrupt", prompt: SCENE_INTERRUPT_PROMPT, repetitions: 1, commandCount: 1, capability: "interrupt" });
@@ -63,6 +68,9 @@ export const SCENE_REGISTRY = new Map([
   ["flyx-c6-reconnect-v1", Object.freeze([BASIC_SEGMENT, RECONNECT_SEGMENT])],
   ["flyx-c7-interactive-v1", Object.freeze([BASIC_SEGMENT, APPROVAL_SEGMENT, INTERRUPT_SEGMENT, RECONNECT_SEGMENT])],
   ["flyx-c8-resume-v1", Object.freeze([BASIC_SEGMENT, RESUME_SEGMENT])],
+  ["flyx-c9-recovery-v1", Object.freeze([BASIC_SEGMENT, Object.freeze({ id: "recovery", prompt: SCENE_RECOVERY_PROMPT, repetitions: 3, commandCount: 3, capability: "recovery" })])],
+  ["flyx-c9-recovery-v2", Object.freeze([BASIC_SEGMENT, Object.freeze({ id: "recovery-readback", prompt: SCENE_RECOVERY_PROMPT, repetitions: 3, commandCount: 0, capability: "recovery" })])],
+  [STEER_SCENE_VERSION, Object.freeze([BASIC_SEGMENT, APPROVAL_SEGMENT, Object.freeze({ id: "steer", prompt: SCENE_STEER_START, repetitions: 1, commandCount: 1, capability: "steer" })])],
 ]);
 /** --scene name -> the registered sceneVersion. */
 export const SCENE_NAMES = new Map([
@@ -72,6 +80,9 @@ export const SCENE_NAMES = new Map([
   ["reconnect", "flyx-c6-reconnect-v1"],
   ["interactive", "flyx-c7-interactive-v1"],
   ["resume", "flyx-c8-resume-v1"],
+  ["recovery", "flyx-c9-recovery-v1"],
+  ["recovery-readback", "flyx-c9-recovery-v2"],
+  ["steer", STEER_SCENE_VERSION],
 ]);
 export function sceneSegments(sceneVersion) { return SCENE_REGISTRY.get(sceneVersion); }
 export function sceneCommandCount(sceneVersion) { return sceneSegments(sceneVersion)?.reduce((total, segment) => total + segment.commandCount, 0) ?? 0; }
@@ -167,7 +178,7 @@ export function parseNativeEvidence(text, { runId, provider, host, entryDigest, 
     let record;
     try { record = JSON.parse(line); } catch { invalid += 1; continue; }
     if (!record || record.v !== 2 || record.domain !== domain || record.source !== "native" || record.runId !== runId || record.provider !== provider
-      || !["turn", "approval", "question", "interrupt", "stop", "reconnect", "recovery", "rewind"].includes(record.kind)
+      || !["turn", "approval", "question", "interrupt", "stop", "reconnect", "recovery", "rewind", "steer"].includes(record.kind)
       || !["passed", "failed", "skipped", "unsupported"].includes(record.result)
       || !/^[a-zA-Z][a-zA-Z0-9._/-]{0,127}$/.test(record.nativeEvent ?? "")
       || !/^[A-Z][A-Z0-9_]{0,95}$/.test(record.evidenceCode ?? "") || !HASH.test(record.attemptIdHash ?? "")
@@ -175,25 +186,27 @@ export function parseNativeEvidence(text, { runId, provider, host, entryDigest, 
       || !host || !verifySignedPayload(record, host) || !entryDigest || record.entryDigest !== entryDigest || record.sceneVersion !== sceneVersion
       || !capabilityMatches(record.kind, record.capability) || !completeArtifact(record.artifact, provider) || !/^[a-z][a-z0-9._-]{0,95}$/.test(record.capability ?? "")
       || artifact && COMPLETE_FACTS.concat(provider === "claude" ? ["sdkVersion"] : []).some((key) => record.artifact[key] !== artifact[key])) { invalid += 1; continue; }
+    if (record.kind === "steer" && (provider !== "codex" || domain !== "isolated-real" || sceneVersion !== STEER_SCENE_VERSION
+      || record.nativeEvent !== "turn/steer" || record.evidenceCode !== "NATIVE_STEER_VERIFIED" || record.result !== "passed")) { invalid += 1; continue; }
     if (domain === "isolated-real") {
       const proof = record.provenance;
       if (!proof || proof.provider !== provider || proof.attemptIdHash !== record.attemptIdHash || !HASH.test(proof.launchRecordDigest ?? "")
-        || !HASH.test(proof.nativeObservationDigest ?? "") || ["interrupt", "stop"].includes(record.kind) && !HASH.test(proof.stopRecordDigest ?? "")
+        || !HASH.test(proof.nativeObservationDigest ?? "") || ["interrupt", "stop", "steer"].includes(record.kind) && !HASH.test(proof.stopRecordDigest ?? "")
         || ["executableDigest", "runtimeDigest", "configFingerprint", "supervisionContractId"].some((key) => proof[key] !== record.artifact[key])) { invalid += 1; continue; }
     }
     const hashes = ["nativeSessionIdHash", "nativeTurnIdHash", "nativeResultIdHash", "nativeRequestIdHash"];
     if (hashes.some((key) => record[key] !== undefined && !HASH.test(record[key]))) { invalid += 1; continue; }
     if (record.result === "passed" && (!record.nativeSessionIdHash || !record.launchRef
-      || (["turn", "interrupt", "stop"].includes(record.kind) && !(provider === "claude" ? record.nativeResultIdHash : record.nativeTurnIdHash))
+      || (["turn", "interrupt", "stop", "steer"].includes(record.kind) && !(provider === "claude" ? record.nativeResultIdHash : record.nativeTurnIdHash))
       || (["approval", "question"].includes(record.kind) && !record.nativeRequestIdHash)
-      || (["interrupt", "stop"].includes(record.kind) && !record.stopRef))) { invalid += 1; continue; }
+      || (["interrupt", "stop", "steer"].includes(record.kind) && !record.stopRef))) { invalid += 1; continue; }
     records.push(record);
   }
   return { records, invalid };
 }
 
 export function nativeCounts(records) {
-  return Object.fromEntries(["turn", "approval", "question", "interrupt", "stop", "reconnect", "recovery", "rewind"].map((kind) => [
+  return Object.fromEntries(["turn", "approval", "question", "interrupt", "stop", "reconnect", "recovery", "rewind", "steer"].map((kind) => [
     kind, new Set(records.filter((record) => record.kind === kind && record.result === "passed").map((record) => kind === "approval" ? record.attemptIdHash + ":" + record.nativeSessionIdHash + ":" + record.nativeRequestIdHash : record.provider === "claude" && record.nativeResultIdHash ? record.nativeSessionIdHash + ":" + record.nativeResultIdHash : record.nativeTurnIdHash ? record.nativeSessionIdHash + ":" + record.nativeTurnIdHash : record.attemptIdHash)).size,
   ]));
 }
@@ -214,27 +227,29 @@ export function environmentMatches(combo, observed) {
   return { matched: reasons.length === 0, reasonCodes: reasons };
 }
 export function evaluateVerification({ combo, deterministic, real, native, observed, requirements, sceneVersion = "flyx-c3-basic-v1" }) {
-  const counts = nativeCounts(native.records);
-  // Per-scene required native counts (design §7): the basic baseline stays 10
-  // turns; interactive segments add approvals/interrupts/reconnects as the
-  // scene (or its per-scene config realRequirements) requires.
-  const sceneCounts = sceneSegments(sceneVersion)?.reduce((required, segment) => {
-    if (segment.id === "approval") required.approvals = Math.max(required.approvals, segment.repetitions);
-    if (segment.id === "interrupt") required.interrupts = Math.max(required.interrupts, segment.repetitions);
-    // The resume segment's adoption evidence is recorded under the reconnect
-    // kind (NATIVE_RESUME_ADOPTED), so it satisfies the reconnect requirement.
-    if (segment.id === "reconnect" || segment.id === "resume") required.reconnects = Math.max(required.reconnects, segment.repetitions);
-    return required;
-  }, { approvals: 0, interrupts: 0, reconnects: 0, recoveries: 0 }) ?? { approvals: 0, interrupts: 0, reconnects: 0, recoveries: 0 };
-  const required = { turns: 10, ...sceneCounts, ...requirements.real };
-  const kindRequirements = { turn: required.turns, approval: required.approvals, interrupt: required.interrupts, reconnect: required.reconnects, recovery: required.recoveries };
+  const records = native.records.filter((record) => record.kind === record.capability);
+  const counts = nativeCounts(records);
+  const segments = sceneSegments(sceneVersion);
+  if (!segments) fail("MATRIX_SCENE_UNSUPPORTED");
+  const fields = { turn: "turns", approval: "approvals", interrupt: "interrupts", reconnect: "reconnects", recovery: "recoveries", steer: "steers" };
+  const kindRequirements = Object.fromEntries(Object.entries(fields).map(([kind, field]) => {
+    const configured = requirements.real?.[field] ?? 0;
+    if (!Number.isSafeInteger(configured) || configured < 0) fail("MATRIX_CONFIG_INVALID");
+    return [kind, Math.max(configured, ...segments.filter((segment) => segment.capability === kind).map((segment) => segment.repetitions))];
+  }));
   const declared = combo.capabilities ?? ["turn"];
-  const capabilities = Object.fromEntries([...new Set(native.records.map((record) => record.capability))].filter(Boolean).map((capability) => [capability, native.records.some((record) => record.capability === capability && record.result === "passed")]));
+  const capabilities = Object.fromEntries([...new Set(records.map((record) => record.capability))].filter(Boolean).map((capability) => [capability, records.some((record) => record.capability === capability && record.result === "passed")]));
   const environment = environmentMatches(combo, observed);
   const detQualifies = deterministic.status === "passed" && deterministic.completed >= (requirements.deterministic?.turns ?? 10);
-  const nativeComplete = native.invalid === 0 && declared.every((capability) => capabilities[capability]) && Object.entries(kindRequirements).every(([kind, count]) => counts[kind] >= count);
+  const adopted = nativeCounts(records.filter((record) => record.evidenceCode === "NATIVE_RESUME_ADOPTED")).reconnect;
+  const steerPinsMatched = records.filter((record) => record.kind === "steer").every((steer) => records.some((record) => record.kind === "turn"
+    && record.result === "passed" && record.attemptIdHash === steer.attemptIdHash && record.nativeSessionIdHash === steer.nativeSessionIdHash
+    && record.nativeTurnIdHash === steer.nativeTurnIdHash && record.launchRef === steer.launchRef && record.provenance?.stopRecordDigest === steer.provenance?.stopRecordDigest));
+  const nativeComplete = native.invalid === 0 && declared.every((capability) => capabilities[capability])
+    && steerPinsMatched && Object.entries(kindRequirements).every(([kind, count]) => counts[kind] >= count)
+    && segments.every((segment) => segment.id !== "resume" || adopted >= segment.repetitions);
   const failures = deterministic.status === "failed" || real.status === "failed" || native.records.some((record) => record.result === "failed");
-  const currentVerification = failures ? "broken" : detQualifies && real.status === "passed" && real.completed >= required.turns && environment.matched && nativeComplete ? "fully-verified" : detQualifies ? "deterministic-verified" : "pending";
+  const currentVerification = failures ? "broken" : detQualifies && real.status === "passed" && real.completed >= kindRequirements.turn && environment.matched && nativeComplete ? "fully-verified" : detQualifies ? "deterministic-verified" : "pending";
   const status = currentVerification; // Persisted/manual status cannot preserve a verdict the current evidence does not prove.
   return { status, currentVerification, counts, capabilities, nativeComplete, invalidEvidence: native.invalid, environment };
 }

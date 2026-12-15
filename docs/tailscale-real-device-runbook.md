@@ -114,6 +114,7 @@ Host 在交互终端本地生成 QR，内容为 `https://<FQDN>/#pair=<payload>`
 1. 持续 Turn 期间让手机飞行 30 秒，Host 保持运行；再恢复蜂窝数据和 Tailscale。
 2. 运行 Turn 时从 Wi-Fi 切蜂窝，再切回 Wi-Fi。
 3. 页面置于后台后返回；另空闲 30 分钟，再发起一次只读操作。
+4. 从原生 App 审批一轮 Autoloop 任务，断网并完全退出 App。恢复连接后重新打开 App，从自动化面板进入原 Session，使用命令列表的 `Check result` 核对原审批。记录所用候选、原命令 ID、原 Interaction 状态及 Router 交付结果。
 
 - 手机断连不取消 Host 上正在运行的 Turn。
 - 自动重连先恢复快照/watermark，再补同步；Timeline sequence 无间隙、无重复项，命令不重复执行。

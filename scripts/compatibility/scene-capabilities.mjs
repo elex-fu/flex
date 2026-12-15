@@ -13,6 +13,7 @@ export const SCENE_CAPABILITY_POLICY = new Map([
   // "reconnect" and "resume" are alternative names for the same policy (the
   // duplicate check refuses passing both).
   ["resume", "resumeConversation"],
+  ["steer", "steerTurn"],
 ]);
 
 /** Parses a comma-separated --capabilities value into ordered policy names. */

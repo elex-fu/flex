@@ -287,17 +287,20 @@ constant.
 | `[basic,interrupt]`                 | `flyx-c5-interrupt-v1`  | turn, interrupt     | focused interrupt verification |
 | `[basic,reconnect]`                 | `flyx-c6-reconnect-v1`  | turn, reconnect     | focused reconnect verification |
 | `[basic,approval,interrupt,reconnect]` | `flyx-c7-interactive-v1` | turn, approval, interrupt, reconnect | destination activation run |
+| `[basic,resume]`                    | `flyx-c8-resume-v1`      | turn, reconnect     | a new Flyx Session adopts the existing native conversation |
+| `[basic,recovery]`                  | `flyx-c9-recovery-v1`    | turn, recovery      | read the native terminal state of three distinct Turns after the original checkout is released |
+| `[basic,recovery-readback]`         | `flyx-c9-recovery-v2`    | turn, recovery      | inspect three of the ten existing baseline Turns without sending additional prompts |
 
 Registry API (pure, no I/O):
 
 ```ts
-export type CompatibilitySceneSegmentId = "basic" | "approval" | "interrupt" | "reconnect";
+export type CompatibilitySceneSegmentId = "basic" | "approval" | "interrupt" | "reconnect" | "resume" | "recovery" | "recovery-readback";
 export type CompatibilitySceneSegment = Readonly<{
   id: CompatibilitySceneSegmentId;
   prompt: string;            // fixed per scene version
   repetitions: number;       // segment turns per run (basic: 10)
   commandCount: number;      // command-id family size
-  capability: "turn" | "approval" | "interrupt" | "reconnect";
+  capability: "turn" | "approval" | "interrupt" | "reconnect" | "recovery";
 }>;
 export const SCENE_REGISTRY: ReadonlyMap<string, readonly CompatibilitySceneSegment[]>; // sceneVersion -> ordered segments
 export function sceneSegments(sceneVersion: string): readonly CompatibilitySceneSegment[] | undefined;
@@ -439,7 +442,7 @@ adapter `respondApproval`.
 
 ## 7. run-matrix + configs
 
-- `run-matrix.mjs`: `--scene basic|approval|interrupt|reconnect|interactive`
+- `run-matrix.mjs`: `--scene basic|approval|interrupt|reconnect|interactive|resume|recovery|recovery-readback`
   (default basic). The deterministic layer always runs the basic segment only
   (the deterministic adapter does not emit approval requests); the real layer
   runs the full scene set. `MATRIX_SCENE_UNSUPPORTED` is removed for
@@ -450,6 +453,12 @@ adapter `respondApproval`.
   run-matrix to spawn the host per layer (already does) and re-await readiness
   with the same runId; the readiness check accepts re-started hosts (pid
   changes; readiness file re-written by the new process).
+- Recovery signs only a fresh `session.recovery.inspect` of the exact original
+  attempt. Each check must report a terminal native outcome, a stopped producer
+  and a clear checkout. The source policy for this scene requests only its
+  baseline capabilities. The destination import and matrix both require the
+  registry's ten baseline Turns and three distinct recovery observations. The
+  readback variant inspects three baseline Turns and uses no additional command slots.
 - New config files `config/claude-compatibility-{approval,interrupt,reconnect,interactive}.json`
   derived from `config/claude-compatibility.json` with per-scene
   `sceneVersion`, `matrixPrompt` (basic prompt stays), `realRequirements`

@@ -25,6 +25,7 @@ Advertise `AttentionCapability` (`attention-v1`) only after schema and service a
 - `attention.registerPush` accepts `{platform:'expo', tokenType:'expo', token, projectId, expiresAt?}` and returns subscription metadata without the token. It requires `access:self`, rotates the device's active token, clips expiry to device expiry, and has a subscription budget.
 - `attention.unregisterPush`, `attention.getPreferences`, `attention.setPreferences`, and `attention.setPresence` require `access:self`. Preferences use `expectedRevision` and default to `{mode:'all', pushEnabled:false, revision:0}`. Presence is tied to the authenticated lease; call `disconnect(principal)` when that lease closes.
 - `attention.list` requires `session:read` and optional Session authorization. Its ordinal cursor, 50-item limit, and encoded 24 KiB page budget bound responses. It includes stale/delivery state and never returns push credentials.
+- Clients that negotiate `attention-actionable-list-v1` may set `actionableOnly: true` for the current inbox. The Host skips expired, superseded and completion facts before paging and checks the current state of the original Interaction. Notification follow-up and history queries can read the original fact with the regular request.
 - `attention.acknowledge` requires `access:self` plus `session:read` and the exact fact version. It acknowledges only this device's reminder and cannot answer an Interaction or approve a Provider action.
 
 `AttentionClient` in `@flyx/client-core` wraps these typed schemas around an authenticated per-Host request function, with mutation command IDs kept outside payloads. The parent integrates central command receipt/dedup handling where required.
@@ -35,11 +36,15 @@ Native clicks pass the strict minimal route into `revalidateAttentionRoute`. The
 
 Push is disabled by default and reports `unavailable`, never delivered. A native application needs an explicitly configured Expo project UUID, OS permission, and a successful native token result before registering; missing project/device setup must remain unavailable.
 
+Set `FLYX_ATTENTION_PUSH_ENABLED=1` in the Host launch environment and set `FLYX_ATTENTION_EXPO_PROJECT_ID` to the same Expo project UUID as the native app's `EXPO_PUBLIC_EXPO_PROJECT_ID`. If the Expo project requires an access token, set `FLYX_ATTENTION_EXPO_ACCESS_TOKEN_FILE` to a local `0600` file owned by the Host user and containing the token. When push is enabled, an invalid project UUID or an unreadable or invalid token file stops startup. Set `FLYX_ATTENTION_PUSH_ENABLED=0` or unset it and restart the Host to disable push.
+
 `ExpoAttentionDriver` requires explicit `enabled:true`, the exact pinned endpoint `https://exp.host/--/api/v2/push/send`, and a configured project UUID. It accepts only a current authorized subscription for that Host/project. Redirects are rejected, responses are bounded, transport timeouts are finite, and errors expose fixed codes rather than remote messages. No request chooses the endpoint.
 
-The route payload is exactly `{v:1, hostId, attentionId, sessionId, turnId?, interactionId?, version, expiresAt}` with a 1536-byte encoded limit. The Expo envelope is data-only with expiry/TTL and an opaque collapse ID; there is no title, body, prompt, reason, path, Diff, content, or response action. Tokens stay private in the Host database and never enter RPC responses or public readiness artifacts.
+The route payload is exactly `{v:1, hostId, attentionId, sessionId, turnId?, interactionId?, version, expiresAt}` with a 1536-byte encoded limit. The Expo alert uses the same generic title and body for every attention kind, with an expiry, an opaque collapse ID, and the `flyx-attention` Android channel created during mobile opt-in. Users open the Host to read current task details. [Expo notification types](https://docs.expo.dev/push-notifications/what-you-need-to-know/)
 
-An Expo push ticket means service acceptance. A successful inspected receipt means provider handoff, not delivery to a device. These states are represented separately, following [Expo's sending documentation](https://docs.expo.dev/push-notifications/sending-notifications/). Real phone delivery, OS background wake behavior, and APNS/FCM credentials remain unverified by these tests. This implementation uses fake transport hooks for verification and makes no external sends.
+Device push tokens stay private in the Host database and never enter RPC responses or public readiness artifacts.
+
+The Host scheduler records a successful Expo ticket as service acceptance. The driver also supports receipt inspection for provider handoff. Local tests use fake transport and leave physical delivery, OS background wake behavior, and APNs/FCM credentials for a native acceptance run. [Expo's sending documentation](https://docs.expo.dev/push-notifications/sending-notifications/)
 
 ## Retention and failure limits
 
@@ -47,4 +52,4 @@ Defaults are 10,000 retained facts, 50,000 per-device delivery records, 256 subs
 
 Expiry removes attention facts, their acknowledgements/deliveries, and expired subscriptions. It preserves source Events. Completion dedup across native and reconciled terminal sources uses the first committed completion timestamp, so replaying an old completion after attention retention cannot resurrect a new reminder. A source fact is keyed by Host/kind/Session/Turn/Interaction/version, and delivery by fact/device; accepted, presented, stale, revoked, and unknown records are not duplicated.
 
-The deterministic tests cover source rollback, no driver within commit, failed wakeup persistence, later-device catch-up, delivery dedup, foreground/background routing, scope changes, revocation with a late send result, stale interaction versions, minimal payload privacy, disabled sinks, encoded budgets, expiry, and unknown-dispatch recovery. Central Host activation and actual native device acceptance belong to the parent integration.
+The deterministic tests cover source rollback, no driver within commit, failed wakeup persistence, later-device catch-up, delivery dedup, foreground/background routing, scope changes, revocation with a late send result, stale interaction versions, minimal payload privacy, disabled sinks, encoded budgets, expiry, and unknown-dispatch recovery.

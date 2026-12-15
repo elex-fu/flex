@@ -10,7 +10,7 @@ import type { NativeHandle, NativeTurnObservation, NativeInspectionExecutionEvid
 import { inspectNativeBoundaryStop } from "../lifecycle/native-boundary-proof.js";
 import type { PlannedEvent } from "../orchestration/command-contract.js";
 import type { SqliteStore } from "../storage/db.js";
-import { RecoveryError, digest, type RecoveryCommandInput, type RecoveryProcessRecord, type RecoveryTarget, type ExecutionRecoveryObservation, type NotDispatchedRecoveryOutcome } from "../storage/recovery-store.js";
+import { RecoveryError, digest, type RecoveryCommandInput, type RecoveryProcessRecord, type RecoveryTarget, type RecoveryWorkspaceObservation, type ExecutionRecoveryObservation, type NotDispatchedRecoveryOutcome } from "../storage/recovery-store.js";
 import { RecoveryService } from "./recovery-service.js";
 
 /** Loaded from a verified Provider manifest, never from an RPC payload or version probe. */
@@ -43,7 +43,7 @@ export type HostRecoveryOptions = {
   resolveResource?: RecoveryResourceResolver;
   processInspector?: ProcessInspector;
   inspectBoundary?: (record: RecoveryProcessRecord, identity: ProcessIdentity) => Promise<ProcessBoundaryObservation>;
-  inspectWorkspace?: (target: RecoveryTarget) => Promise<"clear" | "held" | "unknown">;
+  inspectWorkspace?: (target: RecoveryTarget) => Promise<RecoveryWorkspaceObservation>;
   /** An existing read-only client. Recovery never constructs or resumes a Provider. */
   codexReader?: (handle: NativeHandle) => Pick<AppServerClient, "request"> | undefined;
   /** Explicit recovery inspection only; never used by ordinary history queries. */
@@ -298,9 +298,11 @@ export class HostRecovery {
       }
       proofs.push({ id: record.id, sourceId: boundary.sourceId, contractId: boundary.contractId, identityDigest: boundary.identityDigest });
     }
-    const workspaceState = await this.options.inspectWorkspace?.(target) ?? "unknown";
+    const workspace = await this.options.inspectWorkspace?.(target) ?? "unknown";
     this.assertOpen();
-    return { state: "stopped", workspaceState, evidence: { kind: ordinary ? "managed-processes-stopped" : "process-tree-stopped", sourceId: digest(proofs), ownerId: target.context.hostOwnerId,
+    return { state: "stopped", workspaceState: typeof workspace === "string" ? workspace : workspace.state,
+      ...(typeof workspace === "string" ? {} : { inspectionExecution: workspace.inspectionExecution }),
+      evidence: { kind: ordinary ? "managed-processes-stopped" : "process-tree-stopped", sourceId: digest(proofs), ownerId: target.context.hostOwnerId,
       ownerGeneration: target.context.hostOwnerGeneration, resourceKeys: [...this.options.owner.resourceKeys, `workspace:${this.options.checkoutRoot ?? this.options.workspace}`],
       processRecordIds: proofs.map((proof) => proof.id) } };
   }

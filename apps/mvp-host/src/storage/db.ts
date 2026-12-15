@@ -11,6 +11,9 @@ import { applyWorkspaceHistoryMigration } from "./migrations/009-workspace-histo
 import { applyAttentionMigration } from "./migrations/010-attention.js";
 import { applyExecutionActivationMigration } from "./migrations/011-execution-activation.js";
 import { applyNativeReceiptsMigration } from "./migrations/012-native-receipts.js";
+import { applyClaudeResultProjectionsMigration } from "./migrations/013-claude-result-projections.js";
+import { applyHostTurnQueueMigration } from "./migrations/014-host-turn-queue.js";
+import { applyQueueControlsAndChildTasksMigration } from "./migrations/015-queue-controls-and-child-tasks.js";
 import { applyCommandExecutionMigration } from "./migrations/004-command-execution.js";
 import { ExecutionStore, toExecutionIntent, type RawExecutionIntent } from "./execution-store.js";
 import { decideAcceptTurn } from "../orchestration/decider.js";
@@ -544,6 +547,9 @@ export class SqliteStore {
     applyAttentionMigration(this.db);
     applyExecutionActivationMigration(this.db);
     applyNativeReceiptsMigration(this.db);
+    applyClaudeResultProjectionsMigration(this.db);
+    applyHostTurnQueueMigration(this.db);
+    applyQueueControlsAndChildTasksMigration(this.db);
   }
 
   private upsertTimelineInternal(sessionId: string, input: TimelineUpsert, updatedAt: string): void {

@@ -20,6 +20,29 @@ function fixture() {
 }
 
 describe("global Catalog lifecycle boundary", () => {
+  it("lets a provider stop past five seconds and still drains before releasing ownership", async () => {
+    vi.useFakeTimers();
+    const { owner, store } = fixture();
+    const drain = vi.fn(async () => true);
+    try {
+      const host = new CatalogHostLifecycle({ store, owner,
+        catalog: { closeAndWait: async (budget) => {
+          expect(budget).toBeGreaterThanOrEqual(30_000);
+          await new Promise((resolve) => setTimeout(resolve, 5_200));
+          return [clean];
+        } }, services: [{ drain }],
+      });
+      const closing = host.closeAndWait();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(store.db.open).toBe(true);
+      expect(drain).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(await closing).toMatchObject({ clean: true, closed: true, recoveryRequired: false });
+      expect(drain).toHaveBeenCalledOnce();
+      expect(() => owner.assertActive()).toThrow("Host owner has been released");
+    } finally { vi.useRealTimers(); if (store.db.open) store.close(); }
+  });
+
   it("waits for both Session reports and global delivery before transports, hooks and the shared Store", async () => {
     const { owner, store } = fixture();
     const calls: string[] = [];

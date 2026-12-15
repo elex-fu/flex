@@ -34,6 +34,14 @@ export class CheckpointStore {
       this.unpin(manifest.checkpointId, "capture", manifest.checkpointId);
     })();
   }
+  /** The caller holds the original checkout and has verified that the capture producers stopped. */
+  interruptCapture(initial: CheckpointManifest, completedAt: string): CheckpointManifest {
+    const manifest: CheckpointManifest = { ...initial, status: "failed", completedAt, errorCode: "CAPTURE_INTERRUPTED",
+      samplingConsistency: "unavailable", warnings: ["interrupted_capture_cannot_be_proven_exact"] };
+    this.finish(manifest);
+    if (manifest.phase === "before" || manifest.phase === "session_baseline") this.bindBaseline(manifest);
+    return manifest;
+  }
   get(checkpointId: string, sessionId?: string): CheckpointManifest | undefined {
     this.assertOpen();
     const row = this.db.prepare("SELECT manifest_json FROM checkpoint_captures WHERE checkpoint_id = ?").get(checkpointId) as ManifestRow | undefined;

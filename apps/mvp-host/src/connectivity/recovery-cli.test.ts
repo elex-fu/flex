@@ -1,16 +1,21 @@
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { HostOwnerLock } from "../lifecycle/host-owner.js";
+import { processIdentityDigest } from "../lifecycle/managed-process-evidence.js";
+import type { NativeBoundaryProof } from "../lifecycle/native-boundary-proof.js";
 import type { ProcessInspector } from "../lifecycle/process-inspector.js";
+import { CheckpointStore } from "../checkpoint/checkpoint-store.js";
+import type { CheckpointManifest } from "../checkpoint/types.js";
+import { CatalogStore } from "../storage/catalog-store.js";
 import { WorkspaceLease } from "../workspace/workspace-lease.js";
 import { LEGACY_V2_SCHEMA } from "../test-support/legacy-v2-schema.js";
 import { applyCommandExecutionMigration } from "../storage/migrations/004-command-execution.js";
 import { SessionOrchestrator } from "../session/orchestrator.js";
-import { openForRecoveryMaintenance, openReadOnly } from "../storage/open-store.js";
-import { parseRecoveryCommand, runOfflineRecovery } from "./recovery-cli.js";
+import { openForRecoveryMaintenance, openOwned, openReadOnly } from "../storage/open-store.js";
+import { parseRecoveryCommand, runOfflineOwnerReclaim, runOfflineRecovery } from "./recovery-cli.js";
 
 const roots: string[] = [];
 afterEach(() => roots.splice(0).forEach((root) => rmSync(root, { recursive: true, force: true })));
@@ -141,5 +146,94 @@ describe("offline recovery CLI under retained original guards", () => {
     const result = await runOfflineRecovery({ ...f.inspect(false), action: "acknowledge", evidenceId: evidence.evidenceId, expectedRecoveryRevision: evidence.recoveryRevision, commandId: "must-stay-blocked", acknowledgeUnknown: true }, f.options);
     expect(result).toMatchObject({ state: "blocked", gate: "blocked", ownershipReleased: false }); expect(f.retained()).toEqual(before);
     expect(() => HostOwnerLock.acquire(f.options)).toThrow("Another Host");
+  });
+});
+
+describe("offline reclaim with an interrupted after checkpoint", () => {
+  it.each(["stopped", "unproved-stop", "wrong-lease", "mismatched-receipt", "retry"] as const)("preserves the original attempt and checks %s", (scenario) => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "flyx-after-capture-recovery-")));
+    roots.push(root);
+    const workspace = join(root, "checkout"); mkdirSync(workspace);
+    const options = { databasePath: join(root, "host.sqlite"), identityDirectory: join(root, "identity"), coordinationDirectory: join(root, "coordination"), inspector };
+    const original = HostOwnerLock.acquire(options);
+    const lease = WorkspaceLease.acquire({ workspace, owner: original, operationId: scenario === "wrong-lease" ? "different-turn" : "original-turn", inspector });
+    const store = openOwned({ databasePath: options.databasePath, owner: original });
+    const catalog = new CatalogStore(store);
+    const checkpointId = "after-checkpoint";
+    const session = store.createSession(workspace);
+    const turnId = "original-turn", attemptId = "original-attempt", commandId = "original-command", authSubjectId = "actor";
+    const context = { hostOwnerId: original.ownerId, hostOwnerGeneration: original.generation,
+      sessionId: session.id, flyxTurnId: turnId, runtimeId: "runtime", runtimeGeneration: 1, attemptId };
+    const response = { turnId, status: "completed", result: "original result" };
+    const residency = scenario === "retry" ? "loading" : "loaded";
+    const nativeHandle = { v: 1, provider: "claude", providerInstanceId: "original-instance", workspaceId: session.workspaceId,
+      nativeSessionId: "original-conversation", provenance: "native" } as const;
+    try {
+      catalog.putWorkspace({ workspaceId: session.workspaceId, canonicalRoot: workspace, worktreeRoot: workspace, checkoutKey: workspace,
+        kind: "local", state: "active", repositoryId: "repository", capabilities: [] });
+      catalog.putProvider({ providerInstanceId: nativeHandle.providerInstanceId, provider: nativeHandle.provider, executable: "/usr/bin/false",
+        config: { environment: {}, sandboxRequired: true }, policyVersion: 1, policyCapabilities: [], state: "unconfigured",
+        verification: { state: "unverified", capabilities: [] } });
+      store.db.prepare("INSERT INTO session_catalog VALUES(?,?,?,?,?,NULL)")
+        .run(session.id, nativeHandle.providerInstanceId, "Original Session", null, residency);
+      catalog.setNativeHandle(session.id, nativeHandle);
+      store.acceptTurn({ authSubjectId, commandId, sessionId: session.id, turnId, attemptId, generation: 1, requestHash: "original-hash", prompt: "original" });
+      store.commitEvent(session.id, "turn.completed", response, { turnId, turnStatus: "completed", activityState: "idle",
+        commandReceipt: { authSubjectId, commandId, state: "completed", response } });
+      store.db.prepare("UPDATE execution_intents SET dispatch_context_json=?,state='settled',result_json=? WHERE turn_id=?")
+        .run(JSON.stringify(context), JSON.stringify(scenario === "mismatched-receipt" ? { ...response, result: "different result" } : response), turnId);
+      const birth = inspector.currentIdentity();
+      const boundary: NativeBoundaryProof = { version: 1, boundaryId: "12345678-1234-1234-1234-123456789abc", platform: "linux", backend: "linux_bubblewrap",
+        kernelRelease: "fixture", backendVersion: "fixture", backendDigest: "a".repeat(64), policyDigest: "b".repeat(64), evidenceDigest: "c".repeat(64),
+        verifiedPrivateReadBoundary: true, verifiedPrivateWriteBoundary: true, verifiedChildInheritance: true, treeIsolation: "linux_pid_namespace", verifiedDescendantStop: true };
+      store.db.prepare(`INSERT INTO managed_processes(id,owner_id,owner_generation,runtime_id,runtime_generation,attempt_id,session_id,turn_id,pid,process_group,tree_control,state,updated_at)
+        VALUES('producer',?,?,'runtime',1,?,?,?,?,?,'process_group',?,'then')`).run(original.ownerId, original.generation, attemptId, session.id, turnId, birth.pid, birth.pid, scenario === "unproved-stop" ? "root_exited" : "stopped");
+      store.db.prepare("INSERT INTO managed_process_identities VALUES('producer',?)").run(JSON.stringify(birth));
+      store.db.prepare("INSERT INTO managed_process_boundaries VALUES('producer',?,?)").run(JSON.stringify(boundary), "d".repeat(64));
+      if (scenario !== "unproved-stop") {
+        const identityDigest = processIdentityDigest(birth);
+        store.db.prepare("INSERT INTO managed_process_stop_proofs VALUES('producer',?)").run(JSON.stringify({ kind: "verified-tree-stop",
+          sourceId: `${boundary.boundaryId}:${identityDigest}`, identityDigest, contractId: `native-boundary/v1/${boundary.backend}/${boundary.evidenceDigest}` }));
+      }
+      const capture: CheckpointManifest = { checkpointId, sessionId: session.id, workspaceId: session.workspaceId, workspacePath: workspace, turnId, attemptId,
+        phase: "after", status: "capturing", runtimeGeneration: 1, lease: { workspaceId: session.workspaceId, leaseId: turnId, generation: original.generation },
+        workspaceRef: "original-workspace-ref", indexRef: "original-index-ref", startedAt: "then", entries: [], warnings: [], unsupported: [],
+        statusEntries: [], schemaVersion: 1, sessionRevision: 2, epoch: "epoch", nativeHandle: null, nativeHandleBinding: "binding", capturedAt: "then",
+        policyVersion: 1, unsupportedCount: 0, samplingConsistency: "unavailable" };
+      const checkpoints = new CheckpointStore(store.db);
+      checkpoints.begin(capture);
+      if (scenario === "retry") checkpoints.interruptCapture(checkpoints.require(checkpointId, session.id), "after-prior-commit");
+    } finally { catalog.dispose(); store.close(); }
+    const ownerFiles = () => readdirSync(options.coordinationDirectory).sort();
+    const before = ownerFiles();
+    try {
+      if (scenario === "unproved-stop" || scenario === "wrong-lease" || scenario === "mismatched-receipt") {
+        const blocker = { "unproved-stop": "ORIGINAL_PROCESS_STOP_UNVERIFIED", "wrong-lease": "checkout lease of the original Turn", "mismatched-receipt": "CHECKPOINT_CAPTURE_UNRESOLVED" }[scenario];
+        expect(() => runOfflineOwnerReclaim(options)).toThrow(blocker);
+        expect(ownerFiles()).toEqual(before);
+      } else {
+        expect(runOfflineOwnerReclaim(options)).toEqual({ ownershipReleased: true });
+        expect(ownerFiles()).toEqual([]);
+        const successor = HostOwnerLock.acquire(options);
+        try { WorkspaceLease.acquire({ workspace, owner: successor, inspector }).release(); }
+        finally { successor.release(); }
+      }
+      const reopened = openReadOnly(options.databasePath);
+      try {
+        const released = scenario === "stopped" || scenario === "retry";
+        expect(reopened.getTurn(turnId)).toMatchObject({ attemptId, status: "completed" });
+        expect(reopened.getCommandReceipt(authSubjectId, commandId)).toMatchObject({ state: "completed", response });
+        const resident = reopened.db.prepare("SELECT native_handle_json, residency_state FROM session_catalog WHERE session_id=?").get(session.id);
+        expect(resident).toMatchObject({ native_handle_json: JSON.stringify(nativeHandle), residency_state: released ? "unloaded" : residency });
+        expect(reopened.db.prepare("SELECT COUNT(*) AS n FROM session_events WHERE type='session.recovery.residency.reconciled'").get()).toEqual({ n: released ? 1 : 0 });
+        const capture = new CheckpointStore(reopened.db).require(checkpointId, session.id);
+        expect(capture).toMatchObject({ checkpointId, turnId, attemptId, status: scenario === "stopped" || scenario === "retry" ? "failed" : "capturing" });
+        expect(reopened.db.prepare("SELECT COUNT(*) AS n FROM session_events WHERE type='checkpoint.captured'").get()).toEqual({ n: scenario === "stopped" ? 1 : 0 });
+        if (scenario === "stopped" || scenario === "retry") expect(capture.errorCode).toBe("CAPTURE_INTERRUPTED");
+      } finally { reopened.close(); }
+    } finally {
+      try { lease.release(); } catch { /* The successor already removed the old record. */ }
+      try { original.release(); } catch { /* The successor already removed the old record. */ }
+    }
   });
 });

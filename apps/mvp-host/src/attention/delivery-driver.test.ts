@@ -14,7 +14,7 @@ describe("configured Expo attention driver", () => {
     expect(() => new ExpoAttentionDriver({ enabled: true, endpoint: EXPO_PUSH_SEND_ENDPOINT, projectId: "-".repeat(36) })).toThrow("PUSH_CONFIGURATION_INVALID");
     expect(await new DisabledAttentionDriver().send()).toEqual({ status: "unavailable", code: "PUSH_SINK_UNAVAILABLE" });
   });
-  it("sends data-only routing and reports ticket acceptance separately from provider handoff", async () => {
+  it("sends a generic visible alert with only the attention route as data", async () => {
     const calls: Array<{
       url: string;
       body: unknown;
@@ -25,11 +25,15 @@ describe("configured Expo attention driver", () => {
     }) as unknown as typeof globalThis.fetch;
     const driver = new ExpoAttentionDriver({ enabled: true, endpoint: EXPO_PUSH_SEND_ENDPOINT, projectId, fetch, now: () => new Date("2026-10-15T00:00:00.000Z") });
     expect(await driver.send(sub, route)).toEqual({ status: "accepted", receiptId: "receipt-1", code: "PUSH_SERVICE_ACCEPTED" });
-    const message = calls[0]!.body as Record<string, unknown>;
-    expect(message.data).toEqual(route);
-    expect(message).not.toHaveProperty("title");
-    expect(message).not.toHaveProperty("body");
-    expect(message).not.toHaveProperty("reason");
+    expect(calls[0]).toEqual({ url: EXPO_PUSH_SEND_ENDPOINT, body: {
+      to: sub.token,
+      title: "Flyx",
+      body: "A Host update is available.",
+      channelId: "flyx-attention",
+      data: route,
+      ttl: 3600,
+      collapseId: route.attentionId,
+    } });
     expect(await driver.inspectReceipt(sub, "receipt-1")).toEqual({ status: "provider_delivered", code: "PUSH_PROVIDER_HANDOFF" });
     expect(calls[1]?.url).toBe(EXPO_PUSH_RECEIPT_ENDPOINT);
   });

@@ -527,6 +527,37 @@ export class HostWorktrees {
       } else this.settleBinding(operation, binding, "failed", resultFor(this.store, operation));
     })();
   }
+  /** A new owner may settle a proven never-invoked create, but may not replay it. */
+  settleInterruptedCreates(): void {
+    assertHostOwner(this.options.owner); this.options.catalog.store.assertWriterOwner();
+    const db = this.options.catalog.db;
+    db.transaction(() => {
+      const candidates = db.prepare(`SELECT id FROM execution_intents WHERE kind='worktree.create' AND state='pending'
+        AND claim_owner_id IS NULL AND claim_owner_generation IS NULL AND native_request_id IS NULL`).all() as Array<{ id: string }>;
+      for (const { id } of candidates) {
+        const intent = this.execution.get(id)!;
+        const context = intent.dispatchContext;
+        if (!context || context.hostOwnerId === this.options.owner.ownerId || !intent.commitId || intent.actorKind !== "device") continue;
+        let original: ReturnType<HostWorktrees["bindingFor"]>;
+        try { original = this.bindingFor(intent); } catch { continue; }
+        const { operation, binding } = original;
+        const worktree = this.store.require(operation.worktreeId);
+        const receipt = this.options.catalog.store.getCommandReceipt(binding.actorId, binding.commandId);
+        if (operation.state !== "pending" || operation.stage !== "accepted" || worktree.state !== "creating" || worktree.revision !== 0
+          || this.recoveryBindings(operation).length || this.options.catalog.workspace(worktree.workspaceId) || this.store.steps(operation.operationId).length
+          || !receipt || receipt.state !== "accepted" || receipt.commitId !== intent.commitId || receipt.requestHash !== binding.requestHash
+          || receipt.method !== binding.method || receipt.targetSessionId !== binding.sessionId) continue;
+        const saved = WorktreeResultSchema.safeParse(receipt.response);
+        if (!saved.success || saved.data.operation.operationId !== operation.operationId || saved.data.operation.state !== "pending"
+          || !db.prepare(`SELECT 1 FROM session_events WHERE session_id=? AND sequence=? AND commit_id=? AND type='worktree.create.accepted'
+            AND json_extract(payload_json,'$.operationId')=? AND json_extract(payload_json,'$.worktreeId')=?`)
+            .get(binding.sessionId, intent.sourceSequence, intent.commitId, operation.operationId, operation.worktreeId)
+          || db.prepare("SELECT 1 FROM managed_processes WHERE turn_id=? OR attempt_id=? LIMIT 1").get(operation.worktreeId, context.attemptId)) continue;
+        this.cancelBinding(operation, binding, "WORKTREE_RESTARTED_BEFORE_DISPATCH");
+      }
+    })();
+    this.flushEvents();
+  }
   private cancelUndispatched(): void {
     const rows = this.options.catalog.db.prepare("SELECT id FROM execution_intents WHERE kind IN ('worktree.create','worktree.archive','worktree.restore','worktree.reconcile','worktree.resume') AND state IN ('pending','claimed')").all() as Array<{ id: string }>;
     for (const row of rows) {

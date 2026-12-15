@@ -173,7 +173,8 @@ export class AttentionService {
       throw new AttentionError("FORBIDDEN");
     const items: AttentionSummary[] = [];
     let nextAfter = request.after, hasMore = false;
-    const scanned = this.store.facts(request.after, 1000, request.sessionId);
+    const actionableAt = request.actionableOnly ? now : undefined;
+    const scanned = this.store.facts(request.after, 1000, request.sessionId, actionableAt);
     for (const fact of scanned) {
       if (!this.sessionAllowed(principal.deviceId, fact.session_id) || fact.expires_at <= now) {
         nextAfter = fact.ordinal;
@@ -184,7 +185,12 @@ export class AttentionService {
         nextAfter = fact.ordinal;
         continue;
       }
-      const item: AttentionSummary = { ...this.store.route(fact), kind: fact.kind, createdAt: fact.created_at, acknowledged, stale: !this.store.isCurrent(fact, now), deliveryState: this.store.delivery(fact.id, principal.deviceId)?.state ?? "none" };
+      const stale = !this.store.isCurrent(fact, now);
+      if (request.actionableOnly && stale) {
+        nextAfter = fact.ordinal;
+        continue;
+      }
+      const item: AttentionSummary = { ...this.store.route(fact), kind: fact.kind, createdAt: fact.created_at, acknowledged, stale, deliveryState: this.store.delivery(fact.id, principal.deviceId)?.state ?? "none" };
       if (items.length >= request.limit || Buffer.byteLength(JSON.stringify({ items: [...items, item], nextAfter: fact.ordinal, hasMore: true, unavailable: !this.driver.configured })) > ATTENTION_MAX_PAGE_BYTES) {
         hasMore = true;
         break;
@@ -193,7 +199,7 @@ export class AttentionService {
       nextAfter = fact.ordinal;
     }
     if (!hasMore && scanned.length === 1000)
-      hasMore = this.store.facts(nextAfter, 1, request.sessionId).length > 0;
+      hasMore = this.store.facts(nextAfter, 1, request.sessionId, actionableAt).length > 0;
     return AttentionListResponseSchema.parse({ items, nextAfter, hasMore, unavailable: !this.driver.configured });
   }
   disconnect(principal: AttentionPrincipal): void {

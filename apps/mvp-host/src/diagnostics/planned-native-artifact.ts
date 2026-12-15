@@ -1,4 +1,4 @@
-import { constants, closeSync, fstatSync, openSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { constants, closeSync, fstatSync, openSync, readSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { createHash } from "node:crypto";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -13,10 +13,17 @@ export type PlannedNativeArtifact = Readonly<{
 }>;
 export function measureRuntimeFile(path: string): { path: string; digest: string } {
   const canonical = realpathSync(path); const fd = openSync(canonical, constants.O_RDONLY | constants.O_NOFOLLOW);
-  try { const before = fstatSync(fd); if (!before.isFile() || before.size > 256 * 1024 * 1024) throw new Error("COMPATIBILITY_ARTIFACT_FILE_INVALID");
-    const digest = createHash("sha256").update(readFileSync(fd)).digest("hex"); const after = fstatSync(fd);
-    if (before.ino !== after.ino || before.size !== after.size || before.mtimeMs !== after.mtimeMs) throw new Error("COMPATIBILITY_ARTIFACT_FILE_CHANGED");
-    return { path: canonical, digest };
+  try { const before = fstatSync(fd); if (!before.isFile() || before.size > 512 * 1024 * 1024) throw new Error("COMPATIBILITY_ARTIFACT_FILE_INVALID");
+    const hash = createHash("sha256"), chunk = Buffer.allocUnsafe(Math.min(1024 * 1024, before.size));
+    for (let offset = 0; offset < before.size;) {
+      const read = readSync(fd, chunk, 0, Math.min(chunk.length, before.size - offset), offset);
+      if (!read) throw new Error("COMPATIBILITY_ARTIFACT_FILE_CHANGED");
+      hash.update(chunk.subarray(0, read)); offset += read;
+    }
+    const after = fstatSync(fd), current = statSync(canonical);
+    if ([after, current].some((stat) => before.dev !== stat.dev || before.ino !== stat.ino || before.size !== stat.size
+      || before.mtimeMs !== stat.mtimeMs || before.ctimeMs !== stat.ctimeMs)) throw new Error("COMPATIBILITY_ARTIFACT_FILE_CHANGED");
+    return { path: canonical, digest: hash.digest("hex") };
   } finally { closeSync(fd); }
 }
 export function measuredHostBuildDigest(): string {

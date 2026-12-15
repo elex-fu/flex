@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { SessionSummaryV2 } from "@flyx/mvp-protocol";
 import { ACCESS_RECEIPTS_CAPABILITY, type AccessCommandMethod } from "./access-command-receipts.js";
 import { BOUNDED_CONTENT_CAPABILITY, RecoveryCapability, RecoveryInspectPayloadSchema, RecoveryReconcilePayloadSchema, RecoveryAcknowledgePayloadSchema, ContentChunkRequestSchema, TIMELINE_PROJECTION_CAPABILITY, OpenViewRequestSchema, TimelinePageRequestSchema, TimelineSubscribeRequestSchema, TimelineUnsubscribeRequestSchema, type OpenViewRequest, type TimelinePageRequest, type TimelineSubscribeRequest } from "@flyx/mvp-protocol";
 import type { HostRecovery } from "../session/host-recovery.js";
@@ -37,6 +38,7 @@ export interface RpcContext {
   timelinePage?(request: TimelinePageRequest): unknown;
   timelineSubscribe?(request: TimelineSubscribeRequest): unknown;
   timelineUnsubscribe?(id: string): unknown;
+  watchSessionDirectory?(enabled: boolean): void;
   assertAuthorized(method: string): void;
   subscribe(afterSequence: number): Promise<unknown>;
   access(method: string, payload: unknown): Promise<unknown>;
@@ -56,6 +58,8 @@ export interface CatalogRpcPort {
   capabilities?(): readonly string[];
   dispatchCatalog(frame: RpcRequest, context: RpcContext): Promise<RpcDispatchResult>;
   assertActorSession?(subjectId: string, sessionId: string, scope: "session:read" | "session:write" | "approval:write"): void;
+  subscribeDirectory?(listener: (sessionId: string, membershipChanged: boolean) => void): () => void;
+  readDirectorySummary?(sessionId: string): SessionSummaryV2;
   interactionsForSession?(sessionId: string): InteractionRpcPort | undefined;
 }
 /** Trusted local adapters expose exact method scopes and their own current readiness. */
@@ -263,6 +267,8 @@ export class RpcDispatcher {
       }
       case "session.interrupt": {
         rejectExplicitExecutionTarget();
+        if (frame.payload && typeof frame.payload === "object" && Object.hasOwn(frame.payload, "turnId"))
+          throw new OrchestratorError("SESSION_ROUTING_REQUIRED", "Targeted interrupts require Session routing");
         checkSession(orchestrator.sessionId, "session:write");
         if (!orchestrator.interrupt) throw new OrchestratorError("SESSION_ROUTING_REQUIRED", "Writes require Session routing");
         return orchestrator.interrupt(context.subjectId, commandId());

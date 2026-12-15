@@ -4,12 +4,12 @@ import { createHash } from "node:crypto";
 import { dirname, resolve } from "node:path";
 import type { HostIdentityFileV1 } from "../identity/host-identity.js";
 import { compatibilityDigest, signCompatibilityPayload, verifyCompatibilityPayload, type CompatibilityHostIdentity } from "./compatibility-integrity.js";
-import { sceneSegments } from "./compatibility-scenes.js";
+import { COMPATIBILITY_STEER_SCENE_VERSION, sceneSegments } from "./compatibility-scenes.js";
 import { assertPrivateDirectory, OperationsError } from "../operations/operation-files.js";
 
 export type NativeCompatibilityEvidence = {
   provider: "claude" | "codex";
-  kind: "turn" | "approval" | "question" | "interrupt" | "stop" | "reconnect" | "recovery" | "rewind";
+  kind: "turn" | "approval" | "question" | "interrupt" | "stop" | "reconnect" | "recovery" | "rewind" | "steer";
   capability?: string;
   launchRef?: string;
   stopRef?: string;
@@ -157,7 +157,7 @@ function validProvenance(value: unknown, evidence: { provider: string; kind: str
   const proof = value as CompatibilityNativeProvenance | undefined;
   return !!proof && proof.provider === evidence.provider && proof.attemptIdHash === evidence.attemptIdHash
     && MASK.test(proof.launchRecordDigest) && MASK.test(proof.nativeObservationDigest)
-    && (!["interrupt", "stop"].includes(evidence.kind) || MASK.test(proof.stopRecordDigest ?? ""))
+    && (!["interrupt", "stop", "steer"].includes(evidence.kind) || MASK.test(proof.stopRecordDigest ?? ""))
     && proof.executableDigest === measured.executableDigest && proof.runtimeDigest === measured.runtimeDigest
     && proof.configFingerprint === measured.configFingerprint && proof.supervisionContractId === measured.supervisionContractId;
 }
@@ -171,7 +171,11 @@ export interface CompatibilityRecorderContext {
   entryDigest: string;
 }
 const capabilityMatches = (kind: string, capability: string) => capability === kind || kind === "approval" && ["approval-allow", "approval-deny"].includes(capability);
-const KINDS = ["turn", "approval", "question", "interrupt", "stop", "reconnect", "recovery", "rewind"];
+const KINDS = ["turn", "approval", "question", "interrupt", "stop", "reconnect", "recovery", "rewind", "steer"];
+function validSteerEvidence(evidence: { provider: unknown; domain: unknown; sceneVersion: unknown; nativeEvent: unknown; evidenceCode: unknown; result: unknown }) {
+  return evidence.provider === "codex" && evidence.domain === "isolated-real" && evidence.sceneVersion === COMPATIBILITY_STEER_SCENE_VERSION
+    && evidence.result === "passed" && evidence.nativeEvent === "turn/steer" && evidence.evidenceCode === "NATIVE_STEER_VERIFIED";
+}
 /** Exact runtime facts are mandatory for signed evidence; no version or capability is inferred. */
 export function assertCompleteCompatibilityArtifact(value: NativeCompatibilityArtifact | undefined): asserts value is NativeCompatibilityArtifact {
   artifact(value);
@@ -190,6 +194,8 @@ export class CompatibilityEvidenceRecorder {
       if (!/^[a-zA-Z][a-zA-Z0-9._/-]{0,127}$/.test(evidence.nativeEvent)
         || !/^[A-Z][A-Z0-9_]{0,95}$/.test(evidence.evidenceCode) || !evidence.attemptId || !this.runId || !/^[a-zA-Z0-9-]{1,128}$/.test(this.runId)) throw new OperationsError("COMPATIBILITY_EVIDENCE_INVALID");
       if (!["claude", "codex"].includes(evidence.provider) || !KINDS.includes(evidence.kind) || !["passed", "failed", "skipped", "unsupported"].includes(evidence.result)) throw new OperationsError("COMPATIBILITY_EVIDENCE_INVALID");
+      if (evidence.kind === "steer" && (!validSteerEvidence({ ...evidence, domain: this.context?.domain, sceneVersion: this.context?.sceneVersion })
+        || !evidence.nativeSourceId)) throw new OperationsError("COMPATIBILITY_EVIDENCE_INVALID");
       const measured = this.context ? (typeof this.context.artifact === "function" ? this.context.artifact(evidence.provider) : this.context.artifact) : evidence.artifact;
       const traceable = artifact(measured);
       let provenance: CompatibilityNativeProvenance | undefined;
@@ -207,9 +213,9 @@ export class CompatibilityEvidenceRecorder {
         if (!capabilityMatches(evidence.kind, evidence.capability ?? evidence.kind) || !IDENTITY.test(this.context.sceneVersion) || !MASK.test(this.context.entryDigest)
           || !/^[a-z][a-z0-9._-]{0,95}$/.test(evidence.capability ?? evidence.kind)) throw new OperationsError("COMPATIBILITY_EVIDENCE_INVALID");
         if (evidence.result === "passed" && (!evidence.nativeSessionId || !evidence.launchRef
-          || (["turn", "interrupt", "stop"].includes(evidence.kind) && (evidence.provider === "codex" ? !evidence.nativeTurnId : !(evidence.nativeResultId ?? evidence.nativeSourceId)))
+          || (["turn", "interrupt", "stop", "steer"].includes(evidence.kind) && (evidence.provider === "codex" ? !evidence.nativeTurnId : !(evidence.nativeResultId ?? evidence.nativeSourceId)))
           || (["approval", "question"].includes(evidence.kind) && !evidence.nativeRequestId)
-          || (["interrupt", "stop"].includes(evidence.kind) && !evidence.stopRef))) throw new OperationsError("COMPATIBILITY_NATIVE_PROOF_MISSING");
+          || (["interrupt", "stop", "steer"].includes(evidence.kind) && !evidence.stopRef))) throw new OperationsError("COMPATIBILITY_NATIVE_PROOF_MISSING");
       }
       for (const ref of [evidence.launchRef, evidence.stopRef]) if (ref !== undefined && !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(ref)) throw new OperationsError("COMPATIBILITY_EVIDENCE_INVALID");
       const record = {
@@ -283,6 +289,8 @@ export function readCompatibilityEvidence(path: string, limit = 4096): Compatibi
         if (outcome !== "passed" && outcome !== "failed" && outcome !== "skipped" && outcome !== "unsupported") continue;
         if (typeof parsed.nativeEvent !== "string" || !/^[a-zA-Z][a-zA-Z0-9._/-]{0,127}$/.test(parsed.nativeEvent)) continue;
         if (typeof parsed.evidenceCode !== "string" || !CODE.test(parsed.evidenceCode)) continue;
+        if (kind === "steer" && (!signed || !validSteerEvidence({ provider, result: outcome, domain: parsed.domain,
+          sceneVersion: parsed.sceneVersion, nativeEvent: parsed.nativeEvent, evidenceCode: parsed.evidenceCode }))) continue;
         if (typeof parsed.runId !== "string" || !/^[a-zA-Z0-9-]{1,128}$/.test(parsed.runId)) continue;
         if (typeof parsed.at !== "string" || !Number.isFinite(Date.parse(parsed.at))) continue;
         const attemptIdHash = typeof parsed.attemptIdHash === "string" && MASK.test(parsed.attemptIdHash) ? parsed.attemptIdHash : hash("");
@@ -294,9 +302,9 @@ export function readCompatibilityEvidence(path: string, limit = 4096): Compatibi
             || typeof parsed.capability !== "string" || !capabilityMatches(kind, parsed.capability) || !/^[a-z][a-z0-9._-]{0,95}$/.test(parsed.capability)) continue;
           if (parsed.domain === "isolated-real" && !validProvenance(parsed.provenance, { provider, kind, attemptIdHash }, artifactValue)) continue;
           if (outcome === "passed" && (typeof parsed.nativeSessionIdHash !== "string" || !MASK.test(parsed.nativeSessionIdHash)
-            || typeof parsed.launchRef !== "string" || (["turn", "interrupt", "stop"].includes(kind) && !MASK.test(String(provider === "claude" ? parsed.nativeResultIdHash : parsed.nativeTurnIdHash)))
+            || typeof parsed.launchRef !== "string" || (["turn", "interrupt", "stop", "steer"].includes(kind) && !MASK.test(String(provider === "claude" ? parsed.nativeResultIdHash : parsed.nativeTurnIdHash)))
             || (["approval", "question"].includes(kind) && !MASK.test(String(parsed.nativeRequestIdHash)))
-            || (["interrupt", "stop"].includes(kind) && typeof parsed.stopRef !== "string"))) continue;
+            || (["interrupt", "stop", "steer"].includes(kind) && typeof parsed.stopRef !== "string"))) continue;
         }
         entries.push(Object.freeze({
           provider, kind: kind as NativeCompatibilityEvidence["kind"], result: outcome, nativeEvent: parsed.nativeEvent, evidenceCode: parsed.evidenceCode,
@@ -313,6 +321,8 @@ export function readCompatibilityEvidence(path: string, limit = 4096): Compatibi
 }
 
 /** The trusted accessor used by activation: an unusable log is a typed refusal, not an empty match. */
+export const COMPATIBILITY_EVIDENCE_MAX_AGE_MS = 24 * 60 * 60_000;
+
 export interface CompatibilityEvidenceTrust {
   destination?: CompatibilityHostIdentity;
   endorsementPath?: string;
@@ -379,7 +389,7 @@ export function loadTrustedCompatibilityEvidence(path: string, limit?: number, t
       && (endorsement.recordDigests as unknown[]).includes(entry.digest) && (endorsement.capabilities as unknown[]).includes(entry.capability)
       && entry.artifact && compatibilityEvidenceArtifactDigest(entry.artifact) === endorsement.artifactDigest)
     && entry.domain === (trust.domain ?? "isolated-real") && entry.sceneVersion === (trust.sceneVersion ?? "flyx-c3-basic-v1")
-    && Date.parse(entry.at) <= now + 5_000 && Date.parse(entry.at) >= now - (trust.maxAgeMs ?? 86_400_000)
+    && Date.parse(entry.at) <= now + 5_000 && Date.parse(entry.at) >= now - (trust.maxAgeMs ?? COMPATIBILITY_EVIDENCE_MAX_AGE_MS)
     && (!trust.runId || entry.runId === trust.runId) && (!trust.entryDigest || entry.entryDigest === trust.entryDigest)
     && (!trust.host || Object.entries(trust.host).every(([key, value]) => entry.host?.[key as keyof CompatibilityHostIdentity] === value)));
 }

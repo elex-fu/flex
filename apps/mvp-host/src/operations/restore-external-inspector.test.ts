@@ -15,7 +15,7 @@ import { MACOS_MANAGED_STOP_CONTRACT } from "../lifecycle/managed-stop-contract.
 import { MANAGED_LAUNCH_ORDER_FILENAME, ManagedLaunchOrderLog } from "../lifecycle/managed-launch-order-log.js";
 import { createFixtureManagedGitRunner, fixtureLaunchContext } from "../test-support/managed-git-fixtures.js";
 import { restoreExternalBindingDigest, type RestoreExternalBinding } from "./restore-external-check.js";
-import { createRestoreExternalInspector, type RestoreCheckoutReader } from "./restore-external-inspector.js";
+import { createRestoreExternalInspector, type RestoreCheckoutReader, type RestoreHistoryManifestSource } from "./restore-external-inspector.js";
 import type { ManagedGitRunRequest, ManagedGitRunResult } from "../lifecycle/managed-git-runner.js";
 
 const exec = promisify(execFile);
@@ -130,7 +130,7 @@ describe("restore external inspector", () => {
     f.log.record({ ...context, id: "launch-3", runtimeId: "runtime", state: "running", pid: 5150, processGroup: 5150, processIdentity: { ...identity, pid: 5150 }, treeControl: "process_group" });
     f.log.record({ ...context, id: "launch-4", state: "launching", pid: 6160, processGroup: 6160, processIdentity: { ...identity, pid: 6160 }, treeControl: "process_group" });
     f.log.record({ ...producer, id: "launch-5", processGroup: identity.pid,
-      stopProof: { kind: "managed-group-stop" as const, sourceId: "supervisor", identityDigest: processIdentityDigest(identity),
+      stopProof: { kind: "managed-group-stop", version: 1, sourceId: "supervisor", identityDigest: processIdentityDigest(identity),
         contractId: MACOS_MANAGED_STOP_CONTRACT, launchDigest: hex("l"), processGroup: identity.pid, rootExitObserved: true, groupAbsent: true, observedAt: "2026-01-01T00:00:01.000Z" } });
     const inspect = createRestoreExternalInspector({ orderLog: f.log, openCheckoutReader: () => fakeReader().reader, manifestForInstance: () => undefined, realpath: (path) => path });
     const launches = (await inspect(bindingFixture())).supervisor.launches;
@@ -160,7 +160,7 @@ describe("restore external inspector", () => {
 
   it("leaves histories unknown without a trusted manifest, an exact provider, or a digest-shaped evidence id", async () => {
     const f = await fixture();
-    const inspect = (manifest: ReturnType<typeof vi.fn>) => createRestoreExternalInspector({ orderLog: f.log, openCheckoutReader: () => fakeReader().reader, manifestForInstance: manifest, realpath: (path) => path });
+    const inspect = (manifest: RestoreHistoryManifestSource) => createRestoreExternalInspector({ orderLog: f.log, openCheckoutReader: () => fakeReader().reader, manifestForInstance: manifest, realpath: (path) => path });
     const absent = vi.fn(() => undefined);
     expect((await inspect(absent)(bindingFixture())).histories[0]).toMatchObject({ handleId: "handle-1", state: "unknown", sourceId: "", historyDigest: "" });
     const otherProvider = vi.fn(() => ({ evidenceId: hex("e") }));

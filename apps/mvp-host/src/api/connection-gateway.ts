@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { FrameSchema, ClientHelloV2Schema, ApplicationFrameSchema, BOUNDED_CONTENT_CAPABILITY, TIMELINE_PROJECTION_CAPABILITY, RecoveryCapability, INTERACTION_CAPABILITY, STRUCTURED_QUESTION_CAPABILITY, AttentionCapability, AttentionMethodScopes, type SessionEvent } from "@flyx/mvp-protocol";
+import { FrameSchema, ClientHelloV2Schema, ApplicationFrameSchema, BOUNDED_CONTENT_CAPABILITY, TIMELINE_PROJECTION_CAPABILITY, RecoveryCapability, INTERACTION_CAPABILITY, STRUCTURED_QUESTION_CAPABILITY, AttentionCapability, AttentionMethodScopes, SESSION_DIRECTORY_WATCH_CAPABILITY, SESSION_DIRECTORY_DELTA_CAPABILITY, SESSION_DIRECTORY_DELTA_LIMIT, type SessionEvent } from "@flyx/mvp-protocol";
 import { z } from "zod";
 import { OrchestratorError } from "../session/orchestrator.js";
 import { DeviceRegistry } from "../auth/device-registry.js";
@@ -76,6 +76,8 @@ export class ConnectionGateway {
       } catch { /* A sealed Store has no live view capability. */ }
     }
     if (this.options.catalogPort?.ready !== false) offer(this.options.catalogPort?.capabilities?.bind(this.options.catalogPort));
+    if (!this.options.catalogPort?.subscribeDirectory) caps.delete(SESSION_DIRECTORY_WATCH_CAPABILITY);
+    if (caps.has(SESSION_DIRECTORY_WATCH_CAPABILITY) && this.options.catalogPort?.readDirectorySummary) caps.add(SESSION_DIRECTORY_DELTA_CAPABILITY);
     if (this.options.interactions || this.options.catalogPort?.interactionsForSession || this.options.orchestrator.interactionRpcPort) offer(this.options.interactionCapabilities);
     if (!caps.has(INTERACTION_CAPABILITY)) caps.delete(STRUCTURED_QUESTION_CAPABILITY);
     if (this.options.recoveryForSession) offer(this.options.recoveryCapabilities);
@@ -109,6 +111,10 @@ export class ConnectionGateway {
     let viewRequestId = "\u0000".repeat(128);
     let stopped = false;
     let unsubscribe: (() => void) | undefined;
+    let unsubscribeDirectory: (() => void) | undefined;
+    const directoryChanges = new Map<string, boolean>();
+    let directoryOverflow = false;
+    let deliveringDirectoryChange = false;
     let removeMessage: (() => void) | undefined;
     let removeClose: (() => void) | undefined;
     let heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -126,10 +132,17 @@ export class ConnectionGateway {
     let eventBuffer: SessionEvent[] = [];
     let bufferBytes = 0;
 
+    const stopDirectoryWatch = () => {
+      const release = unsubscribeDirectory;
+      unsubscribeDirectory = undefined;
+      directoryChanges.clear();
+      directoryOverflow = false;
+      release?.();
+    };
     const cleanup = (closeReason = "TRANSPORT_CLOSED") => {
       if (stopped) return;
       stopped = true;
-      unsubscribe?.(); views?.close(); removeMessage?.(); removeClose?.();
+      unsubscribe?.(); stopDirectoryWatch(); views?.close(); removeMessage?.(); removeClose?.();
       clearInterval(heartbeat); clearTimeout(helloTimeout); clearTimeout(closeDeadline);
       if (leaseId) { attentionPort?.disconnect({ leaseId, generation }); devices.closeLease(leaseId, closeReason); }
       eventBuffer = []; bufferBytes = 0; textStreams.clear();
@@ -156,14 +169,14 @@ export class ConnectionGateway {
       frameBudget.assert(envelope(value));
       return value;
     };
-    const send = (frame: Record<string, unknown>, assertCurrent?: () => void): Promise<void> => {
+    const send = (frame: Record<string, unknown>, assertCurrent?: () => void | boolean): Promise<void> => {
       if (stopped) return Promise.resolve();
       // Business overflow is returned as an RPC error; it must not tear down a healthy lease.
       const payload = frameBudget.encode(withGeneration(frame));
       const size = Buffer.byteLength(payload);
       if (outboundBytes + size > HIGH_WATER) { stop(1013, "RESYNC_REQUIRED"); return Promise.reject(new Error("Backpressure")); }
       outboundBytes += size;
-      const sent = outbound.then(async () => { if (!stopped) { assertCurrent?.(); await transport.send(payload); } });
+      const sent = outbound.then(async () => { if (!stopped && assertCurrent?.() !== false) await transport.send(payload); });
       outbound = sent.catch(() => { stop(1013, "RESYNC_REQUIRED"); }).finally(() => { outboundBytes -= size; });
       return sent;
     };
@@ -188,6 +201,65 @@ export class ConnectionGateway {
       if (guard) assertSynchronousAuthorization(guard(principal.deviceId, sessionId, scope) as unknown);
       else if (this.options.catalogPort) throw new OrchestratorError("SESSION_SCOPE_REQUIRED", "Session authorization is unavailable");
       else if (sessionId !== orchestrator.sessionId) throw new OrchestratorError("SESSION_NOT_FOUND", "Session does not exist");
+    };
+    const canReadDirectorySession = (sessionId: string) => {
+      try { assertTarget(sessionId, "session:read"); return true; }
+      catch { return false; }
+    };
+    const flushDirectoryChanges = () => {
+      const watch = unsubscribeDirectory;
+      if (!watch || deliveringDirectoryChange || !directoryChanges.size) return;
+      deliveringDirectoryChange = true;
+      // Group synchronous changes, with one bounded pending batch behind the outbound write.
+      void Promise.resolve().then(async () => {
+        if (unsubscribeDirectory !== watch) return;
+        const affected = [...directoryChanges].filter(([sessionId]) => canReadDirectorySession(sessionId));
+        const overflow = directoryOverflow;
+        directoryChanges.clear();
+        directoryOverflow = false;
+        if (!affected.length) return;
+        const frame = { type: "session.directory.changed" };
+        const catalog = this.options.catalogPort;
+        const readSummary = catalog?.readDirectorySummary?.bind(catalog);
+        if (clientCapabilities.has(SESSION_DIRECTORY_DELTA_CAPABILITY) && readSummary
+          && !overflow && affected.every(([, membershipChanged]) => !membershipChanged)) {
+          let patch: Record<string, unknown> | undefined;
+          try {
+            const sessions = affected.map(([sessionId]) => readSummary(sessionId));
+            if (sessions.every((session, index) => session.sessionId === affected[index]![0] && session.status === "active")) {
+              patch = { ...frame, sessions: publicValue(sessions, orchestrator.workspace) };
+            }
+          } catch { /* A concurrently unavailable summary requires a fresh directory read. */ }
+          if (patch && frameBudget.fits(withGeneration(patch))) {
+            let current = false;
+            await send(patch, () => {
+              current = unsubscribeDirectory === watch && affected.every(([sessionId]) => canReadDirectorySession(sessionId));
+              return current;
+            });
+            if (current) return;
+          }
+        }
+        await send(frame, () => unsubscribeDirectory === watch && affected.some(([sessionId]) => canReadDirectorySession(sessionId)));
+      }).catch(() => { /* Transport failures already invalidate the connection. */ }).finally(() => {
+        deliveringDirectoryChange = false;
+        flushDirectoryChanges();
+      });
+    };
+    const watchSessionDirectory = (enabled: boolean) => {
+      const catalog = this.options.catalogPort;
+      if (version !== 2 || !clientCapabilities.has(SESSION_DIRECTORY_WATCH_CAPABILITY) || !catalog?.subscribeDirectory)
+        throw new OrchestratorError("CAPABILITY_REQUIRED", "Session directory watch capability is required");
+      if (!enabled) { stopDirectoryWatch(); return; }
+      if (unsubscribeDirectory) return;
+      unsubscribeDirectory = catalog.subscribeDirectory((sessionId, membershipChanged) => {
+        if (!unsubscribeDirectory || !canReadDirectorySession(sessionId)) return;
+        if (directoryChanges.has(sessionId) || directoryChanges.size < SESSION_DIRECTORY_DELTA_LIMIT) {
+          directoryChanges.set(sessionId, directoryChanges.get(sessionId) === true || membershipChanged);
+        } else {
+          directoryOverflow = true;
+        }
+        flushDirectoryChanges();
+      });
     };
     const accessContext = (): AccessReceiptContext => { const principal = ensureLease(); return { subjectId: principal.deviceId, leaseId: principal.leaseId, transportGeneration: generation, protocolVersion: version ?? 1, capabilities: clientCapabilities }; };
     const viewOwner = () => { const principal = ensureLease(); return { subjectId: principal.deviceId, leaseId: principal.leaseId, generation }; };
@@ -288,6 +360,10 @@ export class ConnectionGateway {
       }
       const principal = ensureLease();
       switch (method) {
+        case "access.getSelf": {
+          z.object({}).strict().parse(raw);
+          return { deviceId: principal.deviceId, hostId: this.options.hostId, scopes: [...principal.scopes] };
+        }
         case "access.listDevices": return {
           devices: devices.listDevices().map(({ id, hostId, displayName, platform, credentialKind, scopes, createdAt, lastSeenAt, revokedAt }) => ({ id, hostId, displayName, platform, credentialKind, scopes, createdAt, lastSeenAt, revokedAt })),
           currentDeviceId: principal.deviceId,
@@ -395,6 +471,7 @@ export class ConnectionGateway {
           timelinePage: (request) => canonicalViews(request.sessionId).getPage(request),
           timelineSubscribe: (request) => { const opened = canonicalViews(request.sessionId).subscribe(request, deliverCanonical); gates.push(opened); return opened.response; },
           timelineUnsubscribe: (id) => canonicalViews().unsubscribe(id),
+          watchSessionDirectory,
           subscribe, access,
           ...(this.options.accessReceipts ? {
             accessCommand: (method, payload, commandId) => this.options.accessReceipts!.command({ method, payload, commandId }, accessContext()),
@@ -412,7 +489,7 @@ export class ConnectionGateway {
           catch (error) { const code = error && typeof error === "object" && "code" in error ? error.code : undefined; if (typeof code === "string" && /^[A-Z][A-Z0-9_]{0,127}$/.test(code)) throw new OrchestratorError(code, "Attention request rejected"); throw error; }
         } else result = await this.dispatcher.dispatch(frame, context);
         // Revocation intentionally delivers its committed response before its own deferred closure.
-        const responseCurrent = frame.method.startsWith("access.") ? undefined : () => {
+        const responseCurrent = frame.method.startsWith("access.") && frame.method !== "access.getSelf" ? undefined : () => {
           context.assertAuthorized(frame.method);
           for (const [id, scopes] of admittedTargets) for (const scope of scopes) assertTarget(id, scope);
         };

@@ -107,6 +107,35 @@ describe("Session catalog and lazy runtime routing",()=>{
     expect(defaultEvents).toHaveLength(1);expect(secondEvents).toEqual([]);expect(f.runtimeFactory).not.toHaveBeenCalled();unsubscribe();
     f.registry.rename({authSubjectId:"primary-device",commandId:"rename-second"},{sessionId:second.sessionId,expectedRevision:second.revision,title:"Changed second"});expect(defaultEvents).toHaveLength(1);expect(secondEvents).toHaveLength(1);
   });
+  it("signals directory changes after commit and leaves message deltas in the selected stream", async () => {
+    const f = await fixture();
+    const observed: Array<{ id: string; title: string; residency: string; inTransaction: boolean }> = [];
+    const unwatch = f.registry.subscribeDirectory((id) => {
+      const { title, residency } = f.registry.get(id);
+      observed.push({ id, title, residency, inTransaction: f.store.db.inTransaction });
+    });
+    const first = f.create("first");
+    const second = f.create("second", "codex");
+    const stream = vi.fn();
+    f.registry.subscribe(first.sessionId, stream);
+    const delta = f.store.commitEvent(first.sessionId, "assistant.message.delta", { itemId: "message", text: "fragment" });
+    f.registry.publishCommittedEvents([delta]);
+    f.registry.rename({ authSubjectId: "primary-device", commandId: "rename-second" },
+      { sessionId: second.sessionId, expectedRevision: second.revision, title: "Updated second" });
+    expect(f.runtimeFactory).not.toHaveBeenCalled();
+    expect(stream).toHaveBeenCalledExactlyOnceWith(delta);
+    expect(observed).toEqual([
+      { id: first.sessionId, title: "first", residency: "unloaded", inTransaction: false },
+      { id: second.sessionId, title: "second", residency: "unloaded", inTransaction: false },
+      { id: second.sessionId, title: "Updated second", residency: "unloaded", inTransaction: false },
+    ]);
+    await f.registry.ensureLoaded(second.sessionId);
+    await f.registry.closeRuntime(second.sessionId);
+    expect(observed.slice(3).map((row) => row.residency)).toEqual(["loading", "loaded", "closing", "unloaded"]);
+    unwatch();
+    f.create("after-unsubscribe");
+    expect(observed).toHaveLength(7);
+  });
   it("deduplicates loads and waits for the exact close before another runtime starts",async()=>{
     const load=deferred<FakeRuntime>();const f=await fixture(()=>load.promise);const session=f.create("one");
     const one=f.registry.ensureLoaded(session.sessionId);const two=f.registry.ensureLoaded(session.sessionId);expect(one).toBe(two);

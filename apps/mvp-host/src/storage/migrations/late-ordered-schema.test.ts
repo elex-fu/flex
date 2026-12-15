@@ -9,6 +9,10 @@ import { applyCatalogMigration, legacyWorkspaceId } from "./007-catalog.js";
 import { applyInteractionMigration } from "./008-interactions.js";
 import { applyWorkspaceHistoryMigration } from "./009-workspace-history.js";
 import { applyAttentionMigration } from "./010-attention.js";
+import { applyExecutionActivationMigration } from "./011-execution-activation.js";
+import { applyNativeReceiptsMigration } from "./012-native-receipts.js";
+import { applyClaudeResultProjectionsMigration } from "./013-claude-result-projections.js";
+import { applyHostTurnQueueMigration } from "./014-host-turn-queue.js";
 import { inspectSchema, SUPPORTED_SCHEMA_VERSION } from "./schema-version.js";
 
 const roots: string[] = [];
@@ -51,6 +55,7 @@ describe("ordered Catalog, Interaction, workspace history and attention migratio
       expect(store.db.prepare("SELECT kind FROM interaction_delivery_evidence").all()).toEqual([{ kind: "legacy" }]);
       expect(store.db.prepare("SELECT status FROM checkpoint_captures").get()).toEqual({ status: "legacy_inexact" });
       expect(store.db.prepare("SELECT * FROM attention_facts").all()).toEqual([]);
+      expect(store.db.prepare("SELECT * FROM host_turn_queue").all()).toEqual([]);
       expect(store.db.prepare("SELECT * FROM execution_intents").all()).toEqual([]);
       expect(store.db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
       expect(existsSync("/offline/unverified-checkout")).toBe(false);
@@ -91,11 +96,49 @@ describe("ordered Catalog, Interaction, workspace history and attention migratio
     } finally { db.close(); }
   });
 
+  it("backfills unmodified v14 queue identities and their pause into the current schema", () => {
+    const path = file(); seedV6(path);
+    const old = new Database(path);
+    const pauseKey = "host-turn-queue-paused/v1/legacy";
+    let originalRows: unknown[];
+    try {
+      old.pragma("foreign_keys = ON");
+      applyCatalogMigration(old); applyInteractionMigration(old); applyWorkspaceHistoryMigration(old);
+      applyAttentionMigration(old); applyExecutionActivationMigration(old); applyNativeReceiptsMigration(old);
+      applyClaudeResultProjectionsMigration(old); applyHostTurnQueueMigration(old);
+      expect(inspectSchema(old).version).toBe(14);
+
+      const enqueue = old.prepare(`INSERT INTO host_turn_queue
+        (ordinal, queue_id, session_id, auth_subject_id, start_command_id, prompt, state, turn_id, queued_at)
+        VALUES (?, ?, 'legacy', 'actor', ?, ?, ?, ?, ?)`);
+      enqueue.run(2, "already-started", "original-start", null, "started", "old-turn", timestamp);
+      enqueue.run(8, "waiting-first", "first-start", "first task", "queued", null, timestamp);
+      enqueue.run(11, "waiting-second", "second-start", "second task", "queued", null, timestamp);
+      old.prepare("INSERT INTO host_state(key,value_json,updated_at) VALUES (?,'true',?)").run(pauseKey, timestamp);
+      originalRows = old.prepare("SELECT * FROM host_turn_queue ORDER BY ordinal").all();
+    } finally { old.close(); }
+
+    const store = new SqliteStore(path, { mode: "owned" });
+    try {
+      expect(inspectSchema(store.db).version).toBe(SUPPORTED_SCHEMA_VERSION);
+      expect(store.db.prepare(`SELECT ordinal, queue_id, session_id, auth_subject_id, start_command_id,
+        prompt, state, turn_id, reason_code, queued_at FROM host_turn_queue ORDER BY ordinal`).all()).toEqual(originalRows);
+      expect(store.db.prepare("SELECT position,item_revision FROM host_turn_queue ORDER BY ordinal").all()).toEqual([
+        { position: 2, item_revision: 0 }, { position: 8, item_revision: 0 }, { position: 11, item_revision: 0 },
+      ]);
+      expect(store.db.prepare("SELECT value_json,updated_at FROM host_state WHERE key=?").get(pauseKey)).toEqual({ value_json: "true", updated_at: timestamp });
+      expect(store.db.prepare("SELECT * FROM host_child_tasks").all()).toEqual([]);
+      expect(store.db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally { store.close(); }
+  });
+
   it.each([
     [7, "DROP TABLE catalog_import_manifests", "catalog_import_manifests", "source_digest TEXT NOT NULL UNIQUE", "source_digest TEXT UNIQUE"],
     [8, "DROP TABLE interaction_reservations", "interaction_reservations", "ON UPDATE CASCADE", "ON UPDATE RESTRICT"],
     [9, "DROP TABLE managed_worktrees", "managed_worktrees", "CHECK (revision >= 0)", "CHECK (revision >= -1)"],
     [10, "DROP TABLE attention_preferences", "attention_preferences", "CHECK(push_enabled IN (0,1))", "CHECK(push_enabled IN (0,1,2))"],
+    [14, "DROP TABLE host_turn_queue", "host_turn_queue", "CHECK ((state = 'started') = (turn_id IS NOT NULL))", "CHECK (1)"],
+    [15, "DROP TABLE host_child_tasks", "host_child_tasks", "CHECK (child_session_id <> parent_session_id)", "CHECK (1)"],
   ])("rejects corrupted declared migration %i constraints before making any changes", (version, drop, table, from, to) => {
     const path = file(); const store = new SqliteStore(path, { mode: "owned" }); store.close();
     const db = new Database(path);

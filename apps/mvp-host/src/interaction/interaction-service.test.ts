@@ -208,7 +208,15 @@ describe("typed atomic Interaction service", () => {
     expect(() => f.service.respondApproval("device-b", "approve", { sessionId: "session", interactionId: row.approvalId, expectedVersion: 0, action: "deny" })).toThrow("INTERACTION_VERSION_CONFLICT");
     expect(() => f.service.respondLegacyApproval("device-b", "second", row.approvalId, "deny")).toThrow("INTERACTION_RESPONDING");
     expect(f.service.respondLegacyApproval("device-a", "approve", row.approvalId, "allow_once")).toMatchObject({ status: "accepted" });
-    expect(f.service.execution.reservation(row.approvalId)!.intentId).toBe(f.service.interactions.reservation(row.approvalId)!.intentId);
+    const reservation = f.service.interactions.reservation(row.approvalId)!;
+    expect(f.service.execution.reservation(row.approvalId)!.intentId).toBe(reservation.intentId);
+    const itemId = `approval-${row.approvalId}`;
+    expect(f.store.getTimelineItem("session", itemId)?.content).not.toHaveProperty("action");
+    f.service.recordDelivery(reservation.intentId, { kind: "native-ack", sourceId: row.toolUseId, nativeRequestId: row.toolUseId });
+    expect(f.store.getTimelineItem("session", itemId)).toMatchObject({ status: "confirmed", content: { action: "allow_once" } });
+    const delivery = f.store.listEvents("session").events.find((event) => event.type === "interaction.delivery");
+    expect(delivery?.payload).toMatchObject({ itemId, status: "confirmed", action: "allow_once" });
+    expect(f.store.getCommandReceipt("device-b", "approve")).toBeUndefined();
   });
   it("settles canonical native approval resolution and ignores the worker duplicate", () => {
     const f = setup();

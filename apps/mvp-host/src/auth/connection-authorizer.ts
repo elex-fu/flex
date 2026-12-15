@@ -1,3 +1,4 @@
+import { HOST_CHILD_TASK_METHOD_SCOPES, HOST_TURN_QUEUE_METHOD_SCOPES, SESSION_CATALOG_METHOD_SCOPES } from "@flyx/mvp-protocol";
 import type { DeviceRegistry, ConnectionPrincipal } from "./device-registry.js";
 
 export const DEVICE_SCOPES = [
@@ -36,6 +37,8 @@ export class AccessError extends Error {
 }
 
 const METHOD_SCOPES: Readonly<Record<string, DeviceScope>> = Object.freeze({
+  ...HOST_TURN_QUEUE_METHOD_SCOPES,
+  ...HOST_CHILD_TASK_METHOD_SCOPES,
   "host.bootstrap": "host:read",
   "host.getDescriptor": "host:read",
   "host.getSnapshot": "session:read",
@@ -45,6 +48,7 @@ const METHOD_SCOPES: Readonly<Record<string, DeviceScope>> = Object.freeze({
   "workspace.list": "session:read",
   "provider.list": "session:read",
   "session.list": "session:read",
+  "session.watchDirectory": SESSION_CATALOG_METHOD_SCOPES["session.watchDirectory"],
   "session.getSnapshot": "session:read",
   "session.getEvents": "session:read",
   "session.openView": "session:read",
@@ -65,11 +69,13 @@ const METHOD_SCOPES: Readonly<Record<string, DeviceScope>> = Object.freeze({
   "session.unarchive": "session:write",
   "session.closeRuntime": "session:write",
   "session.interrupt": "session:write",
+  "session.steerTurn": "session:write",
   "approval.respond": "approval:write",
   "interaction.get": "session:read",
   "interaction.list": "session:read",
   "interaction.respondApproval": "approval:write",
   "question.respond": "approval:write",
+  "access.getSelf": "session:read",
   "access.getReceipt": "access:self",
   "access.refresh": "access:self",
   "access.revokeSelf": "access:self",

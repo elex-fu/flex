@@ -34,6 +34,41 @@ function managedFixture() {
 }
 
 describe("Claude adapter native terminal receipt", () => {
+  it("forwards the configured model, effort, turn count and budget to the SDK", async () => {
+    queryMock.mockReturnValue(query(() => message({ type: "result", subtype: "success", session_id: "native-session", uuid: "result-uuid", result: "done", total_cost_usd: 0, num_turns: 1 })));
+    const adapter = new ClaudeAdapter({ ...managedFixture().options, workspace, model: "fixture-model", effort: "xhigh", maxTurns: 6, maxBudgetUsd: 0.5, turnTimeoutMs: 120_000 });
+    await expect(adapter.runTurn("turn", "task", undefined, context)).resolves.toMatchObject({ status: "completed" });
+    expect(queryMock.mock.calls[0]![0].options).toMatchObject({ model: "fixture-model", effort: "xhigh", maxTurns: 6, maxBudgetUsd: 0.5, permissionMode: "default", strictMcpConfig: true });
+    expect(await adapter.closeAndWait()).toMatchObject({ stopped: true });
+    expect(() => new ClaudeAdapter({ workspace, effort: "ultra" })).toThrow("CLAUDE_EFFORT_UNSUPPORTED");
+  });
+
+  it("uses the configured timeout and waits for native termination before reporting failure", async () => {
+    let release!: () => void;
+    const terminal = new Promise<void>((done) => { release = done; });
+    const interrupt = vi.fn(async () => { setTimeout(release, 0); });
+    queryMock.mockReturnValue({ async *[Symbol.asyncIterator]() {
+      yield message({ type: "system", subtype: "init", session_id: "native-session", claude_code_version: "fixture", model: "fixture", tools: [] });
+      await terminal;
+      yield message({ type: "result", subtype: "success", terminal_reason: "aborted_streaming", session_id: "native-session", uuid: "timeout-uuid", result: "", total_cost_usd: 0, num_turns: 1 });
+    }, interrupt, close: () => {} } as unknown as Query);
+    const events: AdapterEvent[] = [];
+    const adapter = new ClaudeAdapter({ ...managedFixture().options, workspace, turnTimeoutMs: 20, onEvent: (event) => events.push(event) });
+    await expect(adapter.runTurn("turn", "task", undefined, context)).resolves.toMatchObject({ status: "failed", evidence: { kind: "native-terminal", sourceId: "timeout-uuid" } });
+    expect(interrupt).toHaveBeenCalledOnce();
+    expect(events.find((event) => event.kind === "turn_failed")).toMatchObject({ subtype: "turn_timeout" });
+    expect(await adapter.closeAndWait()).toMatchObject({ stopped: true });
+  });
+
+  it.each(["error_max_turns", "error_max_budget_usd"])("preserves a trusted SDK %s terminal as failure", async (subtype) => {
+    queryMock.mockReturnValue(query(() => message({ type: "result", subtype, session_id: "native-session", uuid: "limit-uuid", errors: ["Configured limit reached"], total_cost_usd: 0, num_turns: 1 })));
+    const events: AdapterEvent[] = [];
+    const adapter = new ClaudeAdapter({ ...managedFixture().options, workspace, maxTurns: 1, maxBudgetUsd: 0.25, onEvent: (event) => events.push(event) });
+    await expect(adapter.runTurn("turn", "task", undefined, context)).resolves.toMatchObject({ status: "failed", evidence: { kind: "native-terminal", sourceId: "limit-uuid" } });
+    expect(events.find((event) => event.kind === "turn_failed")).toMatchObject({ subtype });
+    expect(await adapter.closeAndWait()).toMatchObject({ stopped: true });
+  });
+
   it("journals the trusted receipt when the actual SDK result arrives", async () => {
     const resultMessage = { type: "result", subtype: "success", session_id: "native-session", uuid: "result-uuid", result: "done", total_cost_usd: 0, num_turns: 1 };
     queryMock.mockReturnValue(query(() => message(resultMessage)));
@@ -72,19 +107,22 @@ describe("Claude adapter native terminal receipt", () => {
     expect(await adapter.closeAndWait()).toMatchObject({ stopped: true, treeStopped: true, records: [] });
   });
 
-  it("records interrupt acknowledgement only after the SDK acknowledges the interrupt", async () => {
+  it.each([{ reason: "host test", status: "cancelled", kind: "turn_cancelled" }, { reason: "turn_timeout", status: "failed", kind: "turn_failed" }])("records acknowledged $reason as $status only after the terminal result", async ({ reason, status, kind }) => {
     const receipts: ClaudeNativeTerminalReceipt[] = [];
+    const events: AdapterEvent[] = [];
     queryMock.mockReturnValue({ async *[Symbol.asyncIterator]() {
       yield message({ type: "system", subtype: "init", session_id: "native-session", claude_code_version: "fixture", model: "fixture", tools: [] });
       // The SDK acknowledgement resolves before the terminal result surfaces.
       await new Promise((r) => setTimeout(r, 50));
       yield message({ type: "result", subtype: "success", terminal_reason: "aborted_tools", session_id: "native-session", uuid: "result-uuid", result: "", total_cost_usd: 0, num_turns: 1 });
     }, interrupt: async () => {}, close: () => {} } as unknown as Query);
-    const adapter = new ClaudeAdapter({ ...managedFixture().options, workspace, onEvent: () => {}, onNativeTerminalReceipt: (receipt) => receipts.push(receipt) });
+    const adapter = new ClaudeAdapter({ ...managedFixture().options, workspace, onEvent: (event) => events.push(event), onNativeTerminalReceipt: (receipt) => receipts.push(receipt) });
     const turn = adapter.runTurn("turn", "task", undefined, context);
     await new Promise((r) => setTimeout(r, 10));
-    await expect(adapter.interrupt("host test")).resolves.toBe("accepted");
-    await expect(turn).resolves.toMatchObject({ status: "cancelled" });
+    await expect(adapter.interrupt(reason)).resolves.toBe("accepted");
+    expect(events.some((event) => event.kind === "turn_cancelled" || event.kind === "turn_failed")).toBe(false);
+    await expect(turn).resolves.toMatchObject({ status });
+    expect(events.some((event) => event.kind === kind)).toBe(true);
     expect(receipts).toHaveLength(1);
     expect(receipts[0]!.interruptAcknowledged).toBe(true);
     expect(await adapter.closeAndWait()).toMatchObject({ stopped: true, treeStopped: true, records: [] });

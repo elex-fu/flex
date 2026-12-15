@@ -11,6 +11,7 @@ import type { DispatchContext, ProviderId } from "../provider/types.js";
 import { assertCompleteCompatibilityArtifact, compatibilityEvidenceHash, type CompatibilityNativeProvenance, type NativeCompatibilityArtifact, type NativeCompatibilityEvidence } from "./compatibility-evidence.js";
 import type { PlannedNativeArtifact } from "./planned-native-artifact.js";
 import { compatibilityCanonicalJson, compatibilityDigest } from "./compatibility-integrity.js";
+import { COMPATIBILITY_SCENE_STEER_PROMPT, COMPATIBILITY_SCENE_STEER_RESULT, COMPATIBILITY_SCENE_STEER_START } from "./compatibility-scenes.js";
 
 const key = (id: string) => "compatibility-launch/v1/" + id;
 const refuse = (code: string): never => { throw new OperationsError(code); };
@@ -69,6 +70,42 @@ export function resolveCompatibilityResumePin(db: Database.Database, context: Di
     .get(nativeSessionId, context.sessionId) as { session_id: string } | undefined;
   return adopted ? { adoptedFrom: adopted.session_id } : undefined;
 }
+/** A native ACK alone does not show the original turn followed the new instruction. */
+export function resolveCompatibilitySteerPin(db: Database.Database, context: DispatchContext, nativeSessionId: string, nativeTurnId: string, terminalSequence: number) {
+  const rows = db.prepare(`SELECT s.command_id,s.dispatch_context_json,s.result_json,s.request_hash,r.response_json,
+      e.sequence AS request_sequence
+    FROM execution_intents s JOIN execution_intents t
+      ON t.session_id=s.session_id AND t.turn_id=s.turn_id AND t.attempt_id=s.attempt_id
+      AND t.auth_subject_id=s.auth_subject_id AND t.command_id || '-steer'=s.command_id AND t.kind='start_turn'
+    JOIN command_receipts r ON r.auth_subject_id=s.auth_subject_id AND r.command_id=s.command_id AND r.request_hash=s.request_hash
+      AND r.target_session_id=s.session_id AND r.state='completed' AND r.method='session.steerTurn'
+    JOIN session_events e ON e.session_id=s.session_id AND e.type='turn.steer.requested'
+      AND json_extract(e.payload_json,'$.turnId')=s.turn_id AND json_extract(e.payload_json,'$.commandId')=s.command_id
+    WHERE s.session_id=? AND s.turn_id=? AND s.attempt_id=? AND s.kind='steer_turn' AND s.state='settled'
+      AND s.actor_kind='device' AND json_extract(s.payload_json,'$.prompt')=? AND json_extract(s.payload_json,'$.turnId')=s.turn_id
+      AND json_extract(s.payload_json,'$.nativeSessionId')=? AND json_extract(s.payload_json,'$.nativeTurnId')=?
+      AND json_extract(t.payload_json,'$.prompt')=? AND e.sequence<?`)
+    .all(context.sessionId, context.flyxTurnId, context.attemptId, COMPATIBILITY_SCENE_STEER_PROMPT, nativeSessionId, nativeTurnId, COMPATIBILITY_SCENE_STEER_START, terminalSequence) as Array<{
+      command_id: string; dispatch_context_json: string; result_json: string; request_hash: string; response_json: string; request_sequence: number;
+    }>;
+  const row = rows[0];
+  if (rows.length !== 1 || !row || !row.dispatch_context_json || !row.result_json
+    || compatibilityCanonicalJson(JSON.parse(row.dispatch_context_json)) !== compatibilityCanonicalJson(context)) return undefined;
+  const response = JSON.parse(row.response_json) as { turnId?: unknown; status?: unknown; evidence?: { kind?: string; sourceId?: string } };
+  const ackPrefix = `${nativeTurnId}:steer:`;
+  if (response.turnId !== context.flyxTurnId || response.status !== "delivered" || response.evidence?.kind !== "native-ack"
+    || typeof response.evidence.sourceId !== "string" || !response.evidence.sourceId.startsWith(ackPrefix) || !/^\d+$/.test(response.evidence.sourceId.slice(ackPrefix.length))
+    || compatibilityCanonicalJson(JSON.parse(row.result_json)) !== compatibilityCanonicalJson(response)) return undefined;
+  const message = db.prepare(`SELECT id,sequence,payload_json FROM session_events WHERE session_id=? AND type='assistant.message.completed'
+    AND json_extract(payload_json,'$.turnId')=? AND sequence>? AND sequence<? ORDER BY sequence DESC LIMIT 1`)
+    .get(context.sessionId, context.flyxTurnId, row.request_sequence, terminalSequence) as { id: string; sequence: number; payload_json: string } | undefined;
+  if (!message) return undefined;
+  const completion = JSON.parse(message.payload_json) as { text?: unknown; aborted?: unknown; nativeItemId?: unknown; dispatchContext?: unknown };
+  if (typeof completion.text !== "string" || completion.text.trim() !== COMPATIBILITY_SCENE_STEER_RESULT || completion.aborted
+    || typeof completion.nativeItemId !== "string" || !completion.nativeItemId || !completion.dispatchContext
+    || compatibilityCanonicalJson(completion.dispatchContext) !== compatibilityCanonicalJson(context)) return undefined;
+  return { commandId: row.command_id, requestHash: row.request_hash, requestSequence: row.request_sequence, response, message };
+}
 /** Called by the actual spawn journal after durable launching/boundary commit and before OS spawn. */
 export function saveCompatibilityLaunchArtifact(db: Database.Database, input: {
   processId: string; launchDigest: string; artifact: NativeCompatibilityArtifact; assertOwner: () => void;
@@ -108,7 +145,7 @@ export function resolveManagedNativeProvenance(db: Database.Database, context: D
   // resultUuid:resultDigest / Codex thread-read digest), never the original
   // terminal event, and its status match is proven by the recorder before
   // record(); provenance still pins the original event and binding below.
-  if (!["turn", "interrupt", "stop", "recovery", "approval", "reconnect"].includes(evidence.kind) || !evidence.launchRef || !evidence.nativeSourceId
+  if (!["turn", "interrupt", "stop", "recovery", "approval", "reconnect", "steer"].includes(evidence.kind) || !evidence.launchRef || !evidence.nativeSourceId
     || evidence.provider === "claude" && evidence.nativeResultId !== undefined && evidence.nativeResultId !== evidence.nativeSourceId
     || evidence.attemptId !== context.attemptId) refuse("COMPATIBILITY_NATIVE_SOURCE_UNSUPPORTED");
   return db.transaction(() => {
@@ -184,11 +221,12 @@ export function resolveManagedNativeProvenance(db: Database.Database, context: D
         return true;
       }
       return payload.terminalEvidence.sourceId === evidence.nativeSourceId
-        && (evidence.result !== "passed" || row.type === (evidence.kind === "turn" || evidence.kind === "reconnect" ? "turn.completed" : "turn.cancelled"));
+        && (evidence.result !== "passed" || row.type === (["turn", "reconnect", "steer"].includes(evidence.kind) ? "turn.completed" : "turn.cancelled"));
     });
     if (native.length !== 1) refuse("COMPATIBILITY_ORIGINAL_NATIVE_EVENT_MISSING");
     let interaction: { row: CompatibilityInteractionAnchorRow; delivery: Array<{ kind: string; source_id: string | null }> } | undefined;
     let reconnect: { resumeSessionId: string; establishedGeneration: number } | { adoptedFrom: string } | undefined;
+    let steer: ReturnType<typeof resolveCompatibilitySteerPin>;
     if (evidence.kind === "approval") {
       // Exactly one confirmed interaction row for this attempt/native request;
       // native-ack delivery with a source id proves the answer reached the
@@ -216,6 +254,11 @@ export function resolveManagedNativeProvenance(db: Database.Database, context: D
         ?? resolveCompatibilityResumePin(db, context, String(binding!.native_session_id));
       if (!reconnect) return refuse("COMPATIBILITY_RECONNECT_PIN_MISSING");
     }
+    if (evidence.kind === "steer") {
+      if (evidence.provider !== "codex" || !evidence.nativeSessionId || !evidence.nativeTurnId) return refuse("COMPATIBILITY_STEER_PIN_MISSING");
+      steer = resolveCompatibilitySteerPin(db, context, evidence.nativeSessionId, evidence.nativeTurnId, native[0]!.sequence);
+      if (!steer) return refuse("COMPATIBILITY_STEER_PIN_MISSING");
+    }
     const identity = JSON.parse(String(launch.identity_json)) as ProcessIdentity;
     const boundary = JSON.parse(String(launch.boundary_json)) as unknown;
     const stop = launch.stop_json ? JSON.parse(String(launch.stop_json)) as ProcessTreeStopEvidence : undefined;
@@ -230,7 +273,7 @@ export function resolveManagedNativeProvenance(db: Database.Database, context: D
         ? compatibilityDigest({ interaction: interaction.row, delivery: interaction.delivery, terminal: native[0], binding })
         : reconnect
           ? compatibilityDigest({ event: native[0], binding, reconnect })
-          : compatibilityDigest({ event: native[0], binding }), stopRecordDigest: compatibilityDigest({ processId: evidence.launchRef, stop }),
+          : compatibilityDigest({ event: native[0], binding, ...(steer ? { steer } : {}) }), stopRecordDigest: compatibilityDigest({ processId: evidence.launchRef, stop }),
       executableDigest: artifact.executableDigest!, runtimeDigest: artifact.runtimeDigest!, configFingerprint: artifact.configFingerprint!, supervisionContractId: artifact.supervisionContractId! };
   })();
 }

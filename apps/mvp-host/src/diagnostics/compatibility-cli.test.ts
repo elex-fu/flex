@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -22,8 +23,9 @@ describe("local compatibility maintenance commands", () => {
     const sourcePath = join(directory, "source-public.json"); await writeFile(sourcePath, JSON.stringify(publicHostIdentity(source)), { mode: 0o600 });
     const output = join(directory, "authorization.json");
     const command = parseCompatibilityCommand(["compatibility", "authorize", "--source-host", sourcePath, "--run-id", "run-1", "--provider", "claude", "--entry-digest", hash("a"), "--artifact-digest", hash("b"), "--runtime-digest", hash("c"), "--output", output])!;
+    assert.equal(command.kind, "compatibility-authorize");
     expect(command.sceneVersion).toBeUndefined();
-    expect(parseCompatibilityCommand(["compatibility", "authorize", "--source-host", sourcePath, "--run-id", "run-1", "--provider", "claude", "--entry-digest", hash("a"), "--artifact-digest", hash("b"), "--runtime-digest", hash("c"), "--output", output, "--scene", "flyx-c7-interactive-v1"])!.sceneVersion).toBe("flyx-c7-interactive-v1");
+    expect(parseCompatibilityCommand(["compatibility", "authorize", "--source-host", sourcePath, "--run-id", "run-1", "--provider", "claude", "--entry-digest", hash("a"), "--artifact-digest", hash("b"), "--runtime-digest", hash("c"), "--output", output, "--scene", "flyx-c7-interactive-v1"])).toMatchObject({ kind: "compatibility-authorize", sceneVersion: "flyx-c7-interactive-v1" });
     const assertActive = vi.fn(); const store = { getHostIdentityMirror: () => getHostIdentityMirror(destination) };
     await expect(runCompatibilityCommand(command, { owner: { mode: "runtime", databasePath: "/host.sqlite", assertActive }, identity: destination, store })).rejects.toThrow("COMPATIBILITY_MAINTENANCE_REQUIRED");
     await expect(runCompatibilityCommand(command, { owner: { mode: "maintenance", databasePath: "/host.sqlite", assertActive }, identity: source, store })).rejects.toThrow("COMPATIBILITY_MAINTENANCE_REQUIRED");

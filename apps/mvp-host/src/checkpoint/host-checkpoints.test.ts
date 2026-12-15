@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CHECKPOINT_DIFF_CAPABILITY, CHECKPOINT_REVERT_CAPABILITY, CheckpointDiffPageSchema, CheckpointDiffFileSchema, CheckpointPreviewPageSchema, CheckpointRevertOperationSchema, CheckpointRevertEvidenceSchema, SessionNativeHandleSchema } from "@flyx/mvp-protocol";
+import { CHECKPOINT_DIFF_CAPABILITY, CHECKPOINT_REVERT_CAPABILITY, CHECKPOINT_REVERT_PROGRESS_CAPABILITY, CheckpointDiffPageSchema, CheckpointDiffFileSchema, CheckpointPreviewPageSchema, CheckpointRevertOperationSchema, CheckpointRevertEvidenceSchema, CheckpointRevertProgressResponseSchema, SessionNativeHandleSchema } from "@flyx/mvp-protocol";
 import { FrameBudget } from "../content/frame-budget.js";
 import { ManagedProcessRegistry, SqliteProcessJournal } from "../lifecycle/managed-process-registry.js";
 import { createTestHostOwner } from "../lifecycle/host-owner.js";
@@ -27,6 +28,7 @@ import { WorkspaceRegistry } from "../workspace/workspace-registry.js";
 import { WorkspaceLease } from "../workspace/workspace-lease.js";
 import { assertRestoreWriteReady } from "../operations/restore-service.js";
 import { bindingDigest, CheckpointGitDriver, type CheckpointGitRunResult } from "./git-driver.js";
+import { ControlledRestore } from "./controlled-restore.js";
 import { createHostCheckpoints, type CheckpointRpcContext, type HostCheckpointsOptions, type HostRevertPorts, type HostCheckpointGitRunRequest, type HostCheckpointGitRunner } from "./host-checkpoints.js";
 import type { CheckpointPreviewContext } from "./preview-service.js";
 import type { NativeRevertDriver, NativeRevertProof, NativeRevertRequest, RevertOperation } from "./revert-types.js";
@@ -36,12 +38,13 @@ import { stageRaw } from "./revert-test-support.js";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
-async function fixture(input: { revert?: boolean; verified?: boolean; helper?: string; factory?: boolean } = {}) {
-  const root = await temporaryRepository(); cleanups.push(() => removeFixture(root));
+async function fixture(input: { revert?: boolean; verified?: boolean; helper?: string; factory?: boolean; journalOnly?: boolean } = {}) {
+  const root = input.journalOnly ? await mkdtemp(join(tmpdir(), "flyx-checkpoint-journal-")) : await temporaryRepository();
+  cleanups.push(() => removeFixture(root));
   const owner = createTestHostOwner(), store = openOwned({ databasePath: ":memory:", owner });
   cleanups.push(() => { store.close(); owner.release(); });
   const catalog = new CatalogStore(store); cleanups.push(() => catalog.dispose());
-  const workspaces = new WorkspaceRegistry(catalog, { owner, readOnlyGit: rawWorkspaceGitQuery() }); await workspaces.registerLocal({ workspaceId: "workspace-1", root });
+  const workspaces = new WorkspaceRegistry(catalog, { owner, readOnlyGit: input.journalOnly ? async () => ({ stdout: root }) : rawWorkspaceGitQuery() }); await workspaces.registerLocal({ workspaceId: "workspace-1", root });
   const providers = new ProviderInstanceRegistry(catalog); providers.registerLocal({ providerInstanceId: "provider-1", provider: "codex", executable: process.execPath });
   if (input.verified) providers.recordVerification("provider-1", { state: "verified", runtimeVersion: "fixture-native-v1", capabilities: ["workspaceWrite"] });
   const runtimeFactory = vi.fn(() => { throw new Error("History must not load a Provider"); });
@@ -58,9 +61,12 @@ async function fixture(input: { revert?: boolean; verified?: boolean; helper?: s
   store.createDevice({ id: "device-1", hostId: "host-1", platform: "test", credentialKind: "browser-session", credentialRevision: 1, scopes: ["session:read", "session:write"], createdAt: new Date().toISOString() });
   store.createDevice({ id: "device-2", hostId: "host-1", platform: "test", credentialKind: "browser-session", credentialRevision: 1, scopes: ["session:read", "session:write"], createdAt: new Date().toISOString() });
   let lease = WorkspaceLease.acquire({ workspace: root, owner, operationId: "real-checkout-lease" }); cleanups.push(() => lease.release());
-  let actorAllowed = true, currentNativeHandle: unknown = nativeHandle, runtimeGeneration = 1;
+  let actorAllowed = true, secondSessionAllowed = false, currentNativeHandle: unknown = nativeHandle, runtimeGeneration = 1;
   const purposes: string[] = [];
-  const authorize = vi.fn((id: string, actor: string, _scope: string) => { if (!actorAllowed || !["device-1", "device-2"].includes(actor) || id !== session.sessionId) throw Object.assign(new Error("private authorization detail"), { code: "SCOPE_REQUIRED" }); });
+  const authorize = vi.fn((id: string, actor: string, scope: string) => {
+    const sessionAllowed = id === session.sessionId || secondSessionAllowed && scope === "session:read" && id === second.sessionId;
+    if (!actorAllowed || !["device-1", "device-2"].includes(actor) || !sessionAllowed) throw Object.assign(new Error("private authorization detail"), { code: "SCOPE_REQUIRED" });
+  });
   const currentContext = (): CheckpointPreviewContext => ({ sessionId: session.sessionId, actorId: "device-1", workspaceId: session.workspaceId, lease: { workspaceId: session.workspaceId, leaseId: lease.operationId, generation: owner.generation }, sessionRevision: store.getSession(session.sessionId)!.revision, epoch: views.projector.activeEpoch(session.sessionId)!.epoch, runtimeGeneration, nativeHandle: currentNativeHandle });
   const nativeCalls: NativeRevertRequest[] = [], proofs = new Map<string, NativeRevertProof>();
   const proof = (request: NativeRevertRequest): NativeRevertProof => ({ state: "applied", requestId: request.requestId, originalBinding: request.preparation.originalBinding, targetBinding: request.preparation.targetBinding, proofId: randomUUID(), observedAt: new Date().toISOString(), quiescent: true, pendingRequest: false, nativeHandle });
@@ -105,7 +111,7 @@ async function fixture(input: { revert?: boolean; verified?: boolean; helper?: s
     ...(input.revert ? { revert: ports, restoreOptions: { spawnHelper: managedSpawn, runGit: rawCheckpointGitRunner(), onSpawn: spawn, onExit: exit, ...(input.helper ? { pythonExecutable: input.helper } : {}) } } : {}),
   };
   const host = await createHostCheckpoints(options); cleanups.push(() => { host.seal(); });
-  const rpcContext = (actor = "device-1"): CheckpointRpcContext => ({ subjectId: actor, protocolVersion: 2, capabilities: new Set([CHECKPOINT_DIFF_CAPABILITY, CHECKPOINT_REVERT_CAPABILITY]), assertAuthorized: () => {}, assertSessionScope: (id, scope) => authorize(id, actor, scope) });
+  const rpcContext = (actor = "device-1"): CheckpointRpcContext => ({ subjectId: actor, protocolVersion: 2, capabilities: new Set([CHECKPOINT_DIFF_CAPABILITY, CHECKPOINT_REVERT_CAPABILITY, CHECKPOINT_REVERT_PROGRESS_CAPABILITY]), assertAuthorized: () => {}, assertSessionScope: (id, scope) => authorize(id, actor, scope) });
   const rpc = async (method: string, payload: unknown, commandId?: string, context = rpcContext()) => {
     const result = await host.dispatchCheckpoint({ id: randomUUID(), method, payload, ...(commandId ? { commandId } : {}) }, context); if (!result.handled) throw new Error("NOT_HANDLED"); return result.payload;
   };
@@ -118,7 +124,7 @@ async function fixture(input: { revert?: boolean; verified?: boolean; helper?: s
   const worker = new ExecutionWorker(new ExecutionStore(store), new RuntimeRegistry(), { owner: { id: owner.ownerId, generation: owner.generation }, revalidateDevice: (intent) => authorize(intent.sessionId, intent.authSubjectId, "session:write"), assertWriteReady: () => assertRestoreWriteReady(store.db), onStartOutcome: () => {}, onControlResult: () => {}, drainIngestion: async () => {}, failed: (error) => { throw error; } });
   cleanups.push(() => worker.seal()); host.bindWorker(worker);
   return { root, owner, store, catalog, registry, views, workspaces, session, second, host, options, ports, projectSuccess, runtimeFactory, nativeCalls, spawn, exit, authorize, rpc, rpcContext, capture, currentContext, targetAndPreview, worker, purposes,
-    setLease: (value: WorkspaceLease) => { lease = value; }, setActorAllowed: (value: boolean) => { actorAllowed = value; }, setNative: (value: unknown) => { currentNativeHandle = value; }, setRuntimeGeneration: (value: number) => { runtimeGeneration = value; }, setTimeout: (value: boolean) => { timeout = value; } };
+    setLease: (value: WorkspaceLease) => { lease = value; }, setActorAllowed: (value: boolean) => { actorAllowed = value; }, setSecondSessionAllowed: () => { secondSessionAllowed = true; }, setNative: (value: unknown) => { currentNativeHandle = value; }, setRuntimeGeneration: (value: number) => { runtimeGeneration = value; }, setTimeout: (value: boolean) => { timeout = value; } };
 }
 
 function managedGitFixture(store: ReturnType<typeof openOwned>, request: HostCheckpointGitRunRequest, registries: ManagedProcessRegistry[]): Promise<CheckpointGitRunResult> {
@@ -182,7 +188,7 @@ describe("owned checkpoint production factory and RPC", { timeout: 20_000 }, () 
   });
   it("uses the owned schema migration path and validates readiness without schema writes", async () => {
     const f = await fixture(); const before = f.store.db.prepare("SELECT sql FROM sqlite_master ORDER BY name").all();
-    expect(SUPPORTED_SCHEMA_VERSION).toBe(12); expect(inspectSchema(f.store.db).version).toBe(SUPPORTED_SCHEMA_VERSION);
+    expect(inspectSchema(f.store.db).version).toBe(SUPPORTED_SCHEMA_VERSION);
     expect(f.store.db.prepare("SELECT version FROM schema_migrations ORDER BY version").all()).toEqual(Array.from({ length: SUPPORTED_SCHEMA_VERSION }, (_, index) => ({ version: index + 1 })));
     const validationOnly = await createHostCheckpoints(f.options); cleanups.push(() => validationOnly.seal());
     const support = await f.host.capabilitiesForSession(f.session.sessionId, "device-1");
@@ -262,6 +268,73 @@ describe("owned checkpoint production factory and RPC", { timeout: 20_000 }, () 
     const { page } = await f.targetAndPreview(); const request = { sessionId: f.session.sessionId, commandId: "unsupported", planId: page.planId, expectedSessionRevision: page.expectedSessionRevision, confirmation: true };
     await expect(f.rpc("checkpoint.executeRevert", request, request.commandId)).rejects.toMatchObject({ code: "PROVIDER_REWIND_UNSUPPORTED" }); expect(f.store.getCommandReceipt("device-1", request.commandId)).toBeUndefined(); expect(f.nativeCalls).toEqual([]);
     const unavailable = await fixture({ revert: true, helper: "/unavailable/flyx-helper" }); expect((await unavailable.host.capabilitiesForSession(unavailable.session.sessionId, "device-1")).unsupportedReason).toBe("CONTROLLED_RESTORE_UNAVAILABLE");
+    expect(unavailable.host.transportCapabilities()).toContain(CHECKPOINT_REVERT_PROGRESS_CAPABILITY);
+    expect(await unavailable.rpc("checkpoint.getRevertProgress", { sessionId: unavailable.session.sessionId })).toEqual({ sessionId: unavailable.session.sessionId, operation: null });
+    expect((await fixture({ journalOnly: true })).host.transportCapabilities()).not.toContain(CHECKPOINT_REVERT_PROGRESS_CAPABILITY);
+  });
+  it("returns only original revert progress to other readers without loading execution or granting inspection", async () => {
+    const probe = vi.spyOn(ControlledRestore.prototype, "probe").mockResolvedValue(undefined);
+    cleanups.push(() => { probe.mockRestore(); });
+    const f = await fixture({ revert: true, journalOnly: true });
+    const sessionId = f.session.sessionId;
+    const otherActor = f.rpcContext("device-2");
+    const progressOnly = { ...otherActor, capabilities: new Set([CHECKPOINT_REVERT_PROGRESS_CAPABILITY]) };
+    const getProgress = async (target: { sessionId: string; operationId?: string }) => CheckpointRevertProgressResponseSchema.parse(
+      await f.rpc("checkpoint.getRevertProgress", target, undefined, progressOnly));
+    expect(f.host.transportCapabilities()).toContain(CHECKPOINT_REVERT_PROGRESS_CAPABILITY);
+    expect(await getProgress({ sessionId })).toEqual({ sessionId, operation: null });
+    await expect(f.rpc("checkpoint.getRevertProgress", { sessionId }, undefined, { ...otherActor, capabilities: new Set([CHECKPOINT_DIFF_CAPABILITY]) }))
+      .rejects.toMatchObject({ code: "CAPABILITY_REQUIRED" });
+    await expect(f.rpc("checkpoint.getRevertProgress", { sessionId, actorId: "device-1" }, undefined, progressOnly)).rejects.toMatchObject({ code: "INVALID_PARAMS" });
+
+    // Seed valid journal relationships. This test reads proved progress without running Git, a helper, or a Provider.
+    const { db } = f.store;
+    const checkpointId = "private-checkpoint", planId = "private-plan";
+    const old = "2026-01-01T00:00:00.000Z", recent = "2026-01-01T00:01:00.000Z";
+    db.prepare(`INSERT INTO checkpoint_captures(checkpoint_id,session_id,workspace_id,phase,status,workspace_ref,index_ref,manifest_json,started_at)
+      VALUES (?,?,?,'preview','complete','private-workspace-ref','private-index-ref','{}',?)`).run(checkpointId, sessionId, f.session.workspaceId, old);
+    db.prepare(`INSERT INTO checkpoint_preview_plans(plan_id,actor_id,session_id,checkpoint_id,current_checkpoint_id,state,expires_at,plan_json,created_at)
+      VALUES (?,'device-1',?,?,?,'consumed',?,'{}',?)`).run(planId, sessionId, checkpointId, checkpointId, recent, old);
+    const target = { sessionId, operationId: "blocked-original" };
+    const expected = { ...target, status: "blocked", stage: "workspace_restored", mode: "revert", revision: 4,
+      totalSteps: 2, appliedSteps: 1, errorCode: "REVERT_PARTIAL_FAILURE", recoveryRequired: true };
+    for (const [operationId, stamp, status, stage] of [[target.operationId, old, "blocked", "partial_failure"], ["newer-operation", recent, "completed", "projection_committed"]] as const) {
+      const commandId = `command:${operationId}`;
+      f.store.putCommandReceipt({ authSubjectId: "device-1", commandId, method: "checkpoint.executeRevert", requestHash: commandId,
+        targetSessionId: sessionId, requestFormatVersion: 2, state: status === "blocked" ? "outcome_unknown" : "completed", response: { operationId } });
+      const data = { operationId, sessionId, actorId: "device-1", workspaceId: f.session.workspaceId, mode: "revert", status, stage,
+        lastCompletedStage: "workspace_restored", revision: 4, sessionRevision: 8, targetCheckpointId: checkpointId,
+        safetyCheckpointId: "private-safety-checkpoint", newEpoch: "private-epoch", errorCode: "REVERT_PARTIAL_FAILURE",
+        steps: [{ state: "applied", path: "private-path" }, { state: "outcome_unknown" }] };
+      db.prepare(`INSERT INTO checkpoint_revert_operations(operation_id,session_id,actor_id,command_id,plan_id,revision,stage,status,operation_json,created_at,updated_at)
+        VALUES (?,?,'device-1',?,?,4,?,?,?,?,?)`).run(operationId, sessionId, commandId, planId, stage, status, JSON.stringify(data), stamp, stamp);
+    }
+    db.prepare("UPDATE sessions SET recovery_state='blocked', recovery_revision=3 WHERE id=?").run(sessionId);
+    db.prepare("INSERT INTO checkpoint_revert_gates(session_id,operation_id,recovery_revision,state) VALUES (?,?,3,'blocked')").run(sessionId, target.operationId);
+    await expect(f.rpc("checkpoint.getRevertOperation", target, undefined, otherActor)).rejects.toMatchObject({ code: "REVERT_SCOPE_MISMATCH" });
+    await expect(f.rpc("checkpoint.inspectRevert", target, undefined, otherActor)).rejects.toMatchObject({ code: "REVERT_SCOPE_MISMATCH" });
+
+    f.store.db.prepare("UPDATE devices SET scopes_json=? WHERE id=?").run(JSON.stringify(["session:read"]), "device-2");
+    const readsStart = f.store.db.prepare("SELECT total_changes() AS count").get();
+    const runtimeReadsStart = f.purposes.length;
+    const helperCallsStart = f.spawn.mock.calls.length;
+    const progress = await getProgress(target);
+    expect(progress).toEqual({ sessionId, operation: expected });
+    expect(await getProgress({ sessionId })).toEqual(progress);
+    expect(await getProgress({ sessionId, operationId: "newer-operation" })).toMatchObject({ operation: { operationId: "newer-operation", status: "completed" } });
+    expect(await getProgress({ sessionId, operationId: "missing-operation" })).toEqual({ sessionId, operation: null });
+    await expect(getProgress({ sessionId: f.second.sessionId, operationId: target.operationId })).rejects.toMatchObject({ code: "SCOPE_REQUIRED" });
+    f.setSecondSessionAllowed();
+    expect(await getProgress({ sessionId: f.second.sessionId, operationId: target.operationId })).toEqual({ sessionId: f.second.sessionId, operation: null });
+    expect(f.store.db.prepare("SELECT total_changes() AS count").get()).toEqual(readsStart);
+    expect(f.purposes).toHaveLength(runtimeReadsStart);
+    expect(f.spawn).toHaveBeenCalledTimes(helperCallsStart);
+    expect(f.runtimeFactory).not.toHaveBeenCalled();
+    expect(f.nativeCalls).toHaveLength(0);
+    db.prepare("UPDATE checkpoint_revert_gates SET state='released' WHERE session_id=?").run(sessionId);
+    expect(await getProgress({ sessionId })).toMatchObject({ operation: { operationId: "newer-operation", status: "completed" } });
+    f.setActorAllowed(false);
+    await expect(getProgress(target)).rejects.toMatchObject({ code: "SCOPE_REQUIRED" });
   });
   it("rejects preparation from a different native version even when discovery previously advertised support", async () => {
     const f = await fixture({ revert: true, verified: true }); const { page } = await f.targetAndPreview();
@@ -318,7 +391,12 @@ describe("owned checkpoint production factory and RPC", { timeout: 20_000 }, () 
     const f = await fixture({ revert: true, verified: true }); const { page } = await f.targetAndPreview(); f.setTimeout(true);
     const command = { sessionId: f.session.sessionId, commandId: "native-timeout", planId: page.planId, expectedSessionRevision: page.expectedSessionRevision, confirmation: true };
     const accepted = CheckpointRevertOperationSchema.parse(await f.rpc("checkpoint.executeRevert", command, command.commandId)); f.worker.scan(); await f.worker.drainDispatch();
-    const failed = CheckpointRevertOperationSchema.parse(await f.rpc("checkpoint.getRevertOperation", { sessionId: f.session.sessionId, operationId: accepted.operationId })); expect(failed.status).toBe("blocked"); expect(f.worker.scan()).toBe(0);
+    const failed = CheckpointRevertOperationSchema.parse(await f.rpc("checkpoint.getRevertOperation", { sessionId: f.session.sessionId, operationId: accepted.operationId }));
+    expect(failed).toMatchObject({ operationId: accepted.operationId, stage: "workspace_restored", status: "blocked", recoveryRequired: true });
+    expect(await f.rpc("checkpoint.getRevertProgress", { sessionId: f.session.sessionId }, undefined, f.rpcContext("device-2"))).toMatchObject({
+      operation: { operationId: accepted.operationId, revision: failed.revision, stage: failed.stage, status: failed.status },
+    });
+    expect(f.worker.scan()).toBe(0);
     const evidence = CheckpointRevertEvidenceSchema.parse(await f.rpc("checkpoint.inspectRevert", { sessionId: f.session.sessionId, operationId: accepted.operationId })); expect(evidence.resumable).toBe(true); f.setTimeout(false);
     const recovery = { sessionId: f.session.sessionId, operationId: accepted.operationId, commandId: "resume-after-proof", evidenceId: evidence.evidenceId, expectedSessionRevision: evidence.expectedSessionRevision, confirmation: true };
     expect(CheckpointRevertOperationSchema.parse(await f.rpc("checkpoint.resumeVerified", recovery, recovery.commandId)).status).toBe("queued"); expect(f.worker.scan()).toBe(1); await f.worker.drainDispatch();

@@ -21,6 +21,7 @@ export type AttentionSummary = z.infer<typeof AttentionSummarySchema>;
 export const AttentionListRequestSchema = z.object({
   sessionId: id.optional(), after: revision.default(0), limit: z.number().int().min(1).max(50).default(25),
   includeAcknowledged: z.boolean().default(false),
+  actionableOnly: z.boolean().optional(),
 }).strict();
 export const AttentionListResponseSchema = z.object({
   items: z.array(AttentionSummarySchema).max(50), nextAfter: revision, hasMore: z.boolean(), unavailable: z.boolean(),
@@ -44,6 +45,7 @@ export type AttentionPreferences = z.infer<typeof AttentionPreferencesSchema>;
 export const AttentionSetPreferencesRequestSchema = AttentionPreferencesSchema.omit({ revision: true }).extend({ expectedRevision: revision }).strict();
 export const AttentionPresenceRequestSchema = z.object({ foreground: z.boolean(), sessionId: id.optional() }).strict();
 export const AttentionCapability = "attention-v1" as const;
+export const AttentionActionableListCapability = "attention-actionable-list-v1" as const;
 export const AttentionMethodScopes = Object.freeze({
   "attention.registerPush": "access:self", "attention.unregisterPush": "access:self", "attention.list": "session:read",
   "attention.acknowledge": "access:self", "attention.getPreferences": "access:self", "attention.setPreferences": "access:self",

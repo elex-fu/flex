@@ -263,12 +263,12 @@ export class InteractionService {
           evidenceKind: evidence.kind === "native-ack" ? "native_confirmation" as const : evidence.kind === "local-delivery" ? "local_delivery" as const : "unknown" as const
         };
         const approval = row.legacyApprovalId ? this.store.getApproval(row.legacyApprovalId) : undefined;
-        const action = "action" in reservation.answer ? reservation.answer.action : undefined;
         const delivered = evidence.kind === "native-ack" || evidence.kind === "local-delivery";
+        const action = delivered && row.kind === "approval" && "action" in reservation.answer ? reservation.answer.action : undefined;
         const otherInteractions = this.store.db.prepare("SELECT 1 FROM interactions WHERE session_id=? AND interaction_id<>? AND status IN ('pending','responding') LIMIT 1").get(row.sessionId, row.interactionId);
         const otherApprovals = facts.pendingApprovals.some((pending) => pending.approvalId !== row.legacyApprovalId);
         const options: EventCommitOptions = {
-          ...this.timeline(next),
+          ...this.timeline(next, row.legacyApprovalId, action),
           ...(delivered && facts.activeTurn?.id === row.turnId ? {
             activityState: otherInteractions || otherApprovals ? "waiting_approval" as const : "running" as const,
             turnId: row.turnId, turnStatus: otherInteractions || otherApprovals ? "waiting_approval" as const : "running" as const
@@ -286,10 +286,11 @@ export class InteractionService {
               requestHash: receipt.requestHash, requestFormatVersion: receipt.requestFormatVersion ?? 1, targetSessionId: row.sessionId, required: true,
               state: evidence.kind === "unknown" ? "outcome_unknown" : evidence.kind === "not-dispatched" ? "failed" : "completed", response
             }],
-          ...(delivered && approval?.status === "pending" && action ? { approvalResolutions: [{ approvalId: approval.approvalId, expectedVersion: approval.version, action }] } : {}),
+          ...(approval?.status === "pending" && action ? { approvalResolutions: [{ approvalId: approval.approvalId, expectedVersion: approval.version, action }] } : {}),
           events: [{
               type: "interaction.delivery", payload: {
                 ...itemPayload(next, row.legacyApprovalId), interactionId: row.interactionId, expectedVersion: row.version, status, deliveryState,
+                ...(action ? { action } : {}),
                 ...(evidence.kind === "not-dispatched" || evidence.kind === "unknown" ? { reasonCode: safeReason(evidence.reason) } : {}), interaction: next, dispatchContext: { evidence }
               }, options
             }],
@@ -371,11 +372,11 @@ export class InteractionService {
       return { type, payload: { ...itemPayload(next, row.legacyApprovalId), interactionId: row.interactionId, expectedVersion: row.version, reasonCode: reason, interaction: next }, options: this.timeline(next) };
     });
   }
-  private timeline(value: Interaction, legacyApprovalId?: string): EventCommitOptions {
+  private timeline(value: Interaction, legacyApprovalId?: string, action?: InteractionRespondApprovalRequest["action"]): EventCommitOptions {
     return {
       timeline: {
         itemId: itemId(value, legacyApprovalId ?? this.interactions.get(value.interactionId)?.legacyApprovalId), kind: value.kind === "approval" ? "approval" : "system",
-        status: value.status, content: { ...value, ...(value.kind === "question" ? { message: "This Turn needs structured input from a question-capable client." } : {}) }
+        status: value.status, content: { ...value, ...(action ? { action } : {}), ...(value.kind === "question" ? { message: "This Turn needs structured input from a question-capable client." } : {}) }
       }
     };
   }

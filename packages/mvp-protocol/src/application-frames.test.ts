@@ -18,6 +18,7 @@ describe("application protocol version 2", () => {
       { type: "event", sessionId: "session-1", event: {
         id: "event-1", sessionId: "session-1", sequence: 1, type: "turn.started", payload: {}, occurredAt: "2026-09-08T10:00:00Z",
       }, transportGeneration: 3 },
+      { type: "session.directory.changed", transportGeneration: 3 },
       { type: "ping", nonce: "ping-1", transportGeneration: 3 },
       { type: "pong", nonce: "ping-1", transportGeneration: 3 },
     ];
@@ -42,6 +43,11 @@ describe("application protocol version 2", () => {
       type: "event", sessionId: "session-1", transportGeneration: 2,
       event: { id: "event-1", sessionId: "other-session", sequence: 1, type: "turn.started", payload: {}, occurredAt: "now" },
     }).success).toBe(false);
+  });
+
+  it("keeps the directory notification free of Session data", () => {
+    expect(ApplicationFrameSchema.safeParse({ type: "session.directory.changed", transportGeneration: 3, sessionId: "session-1" }).success).toBe(false);
+    expect(ApplicationFrameSchema.safeParse({ type: "session.directory.changed", transportGeneration: 3, payload: {} }).success).toBe(false);
   });
 
   it("measures the 256 KiB limit in UTF-8 bytes at both encode and parse", () => {

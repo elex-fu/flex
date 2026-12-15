@@ -12,10 +12,13 @@ import { assertRestoreWriteReady } from "../operations/restore-service.js";
 import { OperationsError } from "../operations/operation-files.js";
 import { compatibilityEvidenceArtifactDigest, assertCompleteCompatibilityArtifact, type NativeCompatibilityArtifact, type CompatibilityEvidenceArtifact } from "./compatibility-evidence.js";
 import { compatibilityDigest, verifyCompatibilityPayload, type CompatibilityHostIdentity } from "./compatibility-integrity.js";
-import type { CompatibilityRunAuthorization } from "./compatibility-import.js";
+import { COMPATIBILITY_AUTHORIZATION_TTL_MS, type CompatibilityRunAuthorization } from "./compatibility-import.js";
 import { assertControlledCompatibilityEntry, COMPATIBILITY_SCENE_VERSION, type CompatibilityReadinessOptions } from "./compatibility-readiness.js";
 import {
   compatibilitySceneCommandIds as sceneRegistryCommandIds,
+  COMPATIBILITY_SCENE_STEER_PROMPT,
+  COMPATIBILITY_SCENE_STEER_START,
+  COMPATIBILITY_STEER_SCENE_VERSION,
   sceneSegmentPromptAt,
   sceneSegments,
   sceneSegmentCommandIds,
@@ -26,7 +29,7 @@ declare const versionProbeAuthority: unique symbol;
 export type CompatibilityScenePermit = Readonly<{ kind: "compatibility-scene-start" | "compatibility-scene-control"; [scenePermit]: true }>;
 export type CompatibilityVersionProbeRequest = Readonly<{
   provider: "claude" | "codex"; executable: Readonly<{ path: string; digest: string }>;
-  configFingerprint: string; runtimeDigest: string; operation: "--version";
+  configFingerprint: string; runtimeDigest: string; operation: "--version" | "auth status";
 }>;
 export type CompatibilityVersionProbeAuthority = Readonly<{
   assertAuthorized(request: CompatibilityVersionProbeRequest): void;
@@ -46,8 +49,8 @@ export type CompatibilitySceneStart = Readonly<{
  * instance which only exists after destination import.
  */
 export type CompatibilitySceneControl = Readonly<{
-  actorId: string; commandId: string; method: "session.interrupt" | "approval.respond"; requestHash: string; sessionId: string;
-}>;
+  actorId: string; commandId: string; requestHash: string; sessionId: string;
+} & ({ method: "session.interrupt" | "approval.respond" } | { method: "session.steerTurn"; turnId: string; prompt: string })>;
 export type CompatibilityScenePolicyOptions = {
   authorization: unknown;
   /** Independently pinned local destination identity, never taken from the ticket itself. */
@@ -72,6 +75,8 @@ export type CompatibilityVersionProbeOptions = Omit<CompatibilityScenePolicyOpti
 function fail(code: string): never { throw new OperationsError(code); }
 const same = (left: unknown, right: unknown) => compatibilityDigest(left) === compatibilityDigest(right);
 const bytesDigest = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
+const isSceneStart = (input: CompatibilitySceneStart | CompatibilitySceneControl): input is CompatibilitySceneStart =>
+  "prompt" in input && !("turnId" in input);
 /** Legacy c3 helper kept for back-compat with existing tickets and tests. */
 export function compatibilitySceneCommandIds(runId: string): readonly string[] {
   if (!/^[a-zA-Z0-9-]{1,128}$/.test(runId)) fail("COMPATIBILITY_RUN_MISMATCH");
@@ -118,7 +123,8 @@ export class CompatibilityScenePolicy {
     const assertAuthorized = (request: CompatibilityVersionProbeRequest) => {
       source.assertSource(); options.assertBaseline();
       const candidate = options.measureCandidateArtifact();
-      if (request.operation !== "--version" || request.provider !== options.entry.provider || request.executable.path !== candidate.executablePath
+      if ((request.operation !== "--version" && !(request.operation === "auth status" && request.provider === "claude"))
+        || request.provider !== options.entry.provider || request.executable.path !== candidate.executablePath
         || request.executable.digest !== candidate.executableDigest || request.configFingerprint !== candidate.configFingerprint
         || request.runtimeDigest !== candidate.runtimeDigest) fail("COMPATIBILITY_VERSION_PROBE_REJECTED");
     };
@@ -137,7 +143,7 @@ export class CompatibilityScenePolicy {
       || sceneSegments(ticket.sceneVersion) === undefined || ticket.runId !== options.entry.runId
       || !Number.isFinite(Date.parse(ticket.issuedAt)) || !Number.isFinite(Date.parse(ticket.expiresAt))
       || Date.parse(ticket.issuedAt) > this.now() + 5_000 || Date.parse(ticket.expiresAt) <= this.now()
-      || Date.parse(ticket.expiresAt) - Date.parse(ticket.issuedAt) > 60 * 60_000) fail("COMPATIBILITY_AUTHORIZATION_INVALID");
+      || Date.parse(ticket.expiresAt) - Date.parse(ticket.issuedAt) > COMPATIBILITY_AUTHORIZATION_TTL_MS) fail("COMPATIBILITY_AUTHORIZATION_INVALID");
     const source = publicHostIdentity(options.entry.identity);
     if (!same(ticket.sourceHost, source) || source.fingerprint === options.expectedDestination.fingerprint || source.hostId === options.expectedDestination.hostId) fail("COMPATIBILITY_SOURCE_MISMATCH");
     const mirror = options.store.getHostIdentityMirror();
@@ -185,14 +191,22 @@ export class CompatibilityScenePolicy {
   private assertControl(input: CompatibilitySceneControl): void {
     this.assertSource();
     if (input.sessionId !== this.binding.sessionId
-      || (input.method !== "session.interrupt" && input.method !== "approval.respond")
+      || (input.method !== "session.interrupt" && input.method !== "approval.respond" && input.method !== "session.steerTurn")
       || !input.commandId || input.commandId.length > 256
       || this.commandIds.includes(input.commandId)
       || !/^[a-f0-9]{64}$/.test(input.requestHash)) fail("COMPATIBILITY_SCENE_REQUEST_REJECTED");
     this.options.assertBaseline(input.actorId, input.sessionId);
     const actor = this.options.store.getDevice(input.actorId);
-    const requiredScope = input.method === "session.interrupt" ? "session:write" : "approval:write";
+    const requiredScope = input.method === "approval.respond" ? "approval:write" : "session:write";
     if (!actor || actor.revokedAt || actor.expiresAt && Date.parse(actor.expiresAt) <= this.now() || !actor.scopes.includes(requiredScope)) fail("COMPATIBILITY_SCENE_DEVICE_REJECTED");
+    if (input.method === "session.steerTurn") {
+      if (this.ticket.sceneVersion !== COMPATIBILITY_STEER_SCENE_VERSION || this.binding.provider !== "codex"
+        || input.prompt !== COMPATIBILITY_SCENE_STEER_PROMPT) fail("COMPATIBILITY_SCENE_REQUEST_REJECTED");
+      const [startCommandId] = sceneSegmentCommandIds(this.ticket.sceneVersion, this.ticket.runId, "steer");
+      const turn = this.options.store.getActiveTurn(input.sessionId);
+      if (!turn || turn.id !== input.turnId || turn.commandId !== startCommandId || turn.authSubjectId !== input.actorId
+        || turn.prompt !== COMPATIBILITY_SCENE_STEER_START || input.commandId !== `${startCommandId}-steer`) fail("COMPATIBILITY_SCENE_REQUEST_REJECTED");
+    }
   }
   authorizeControl(input: CompatibilitySceneControl): CompatibilityScenePermit {
     this.assertControl(input);
@@ -201,7 +215,7 @@ export class CompatibilityScenePolicy {
   }
   private original(permit: CompatibilityScenePermit): CompatibilitySceneStart | CompatibilitySceneControl {
     const input = this.permits.get(permit); if (!input) return fail("COMPATIBILITY_SCENE_PERMIT_INVALID");
-    if ("prompt" in input) this.assertStart(input); else this.assertControl(input); return input;
+    if (isSceneStart(input)) this.assertStart(input); else this.assertControl(input); return input;
   }
   assertResource(permit: CompatibilityScenePermit, binding: CompatibilitySceneBinding): void {
     this.original(permit);
@@ -235,7 +249,7 @@ export class CompatibilityScenePolicy {
   assertAcceptInCommit<T>(permit: CompatibilityScenePermit, input: { request: CommandRequest; plan: CommandPlan<T> }): void {
     if (!this.options.store.db.inTransaction) fail("COMPATIBILITY_SCENE_TRANSACTION_REQUIRED");
     const permitInput = this.original(permit), { request, plan } = input;
-    if (!("prompt" in permitInput)) fail("COMPATIBILITY_SCENE_REQUEST_REJECTED");
+    if (!isSceneStart(permitInput)) fail("COMPATIBILITY_SCENE_REQUEST_REJECTED");
     const original: CompatibilitySceneStart = permitInput;
     const segmentPrompt = this.promptByCommandId.get(original.commandId);
     if (!segmentPrompt) fail("COMPATIBILITY_SCENE_REQUEST_REJECTED");

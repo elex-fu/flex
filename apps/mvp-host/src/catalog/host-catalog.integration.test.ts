@@ -3,7 +3,8 @@ import { mkdtempSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { BOUNDED_CONTENT_CAPABILITY, SESSION_CATALOG_CAPABILITY, TIMELINE_PROJECTION_CAPABILITY, CatalogMutationResponseSchema, SessionSnapshotV2Schema, type SessionEvent, type CatalogMutationResponse } from "@flyx/mvp-protocol";
+import { BOUNDED_CONTENT_CAPABILITY, SESSION_CATALOG_CAPABILITY, TIMELINE_PROJECTION_CAPABILITY, TURN_STEER_CAPABILITY, CatalogMutationResponseSchema, SessionSnapshotV2Schema, type SessionEvent, type CatalogMutationResponse } from "@flyx/mvp-protocol";
+import { SESSION_DIRECTORY_WATCH_CAPABILITY, TURN_INTERRUPT_TARGET_CAPABILITY } from "@flyx/mvp-protocol";
 import { createTestHostOwner, HostOwnerLock } from "../lifecycle/host-owner.js";
 import { openOwned } from "../storage/open-store.js";
 import { SqliteStore } from "../storage/db.js";
@@ -15,10 +16,11 @@ import { CommandEngine, hashCommandRequest } from "../orchestration/command-engi
 import { decideAcceptTurn, decideInterrupt } from "../orchestration/decider.js";
 import type { CommandRequest } from "../orchestration/command-contract.js";
 import type { SessionRuntimeContext, RuntimeCloseReport } from "../session/session-registry.js";
+import { HostTurnQueue } from "../session/host-turn-queue.js";
 import { SessionOrchestrator } from "../session/orchestrator.js";
 import { ClaudeAdapter } from "../claude/adapter.js";
 import type { NativeBoundaryAssessment } from "../lifecycle/native-execution-boundary.js";
-import type { ProviderAdapter } from "../provider/types.js";
+import { fenceAdapterEvent, type DispatchContext, type ProviderAdapter, type ProviderControlOutcome, type ProviderOutcome } from "../provider/types.js";
 import { JsonTimelineBudget } from "../timeline/contracts.js";
 import { createHostCatalogBindings, HostCatalog, type CatalogExecutionRuntime, type CatalogRpcContext, type HostCatalogOptions } from "./host-catalog.js";
 const clean: RuntimeCloseReport = { closed: true, producerStopped: true, clean: true, state: "stopped" };
@@ -95,6 +97,103 @@ async function fixture(options: Partial<HostCatalogOptions> = {}, withInteractio
     return { root, checkout, providerRoot, host, owner, store, configuration, runtimeFactory, context, rpc, create };
 }
 describe("production Host catalog binding", () => {
+    it("admits only a strict negotiated directory watch with Session read scope", async () => {
+        const f = await fixture();
+        const watchSessionDirectory = vi.fn();
+        const reader = f.context("reader", { protocolVersion: 2,
+            capabilities: new Set([SESSION_CATALOG_CAPABILITY, SESSION_DIRECTORY_WATCH_CAPABILITY]), watchSessionDirectory });
+        expect(f.host.capabilities()).toContain(SESSION_DIRECTORY_WATCH_CAPABILITY);
+        await expect(f.rpc("session.watchDirectory", { enabled: true }, undefined, f.context("reader", { protocolVersion: 2, watchSessionDirectory })))
+            .rejects.toMatchObject({ code: "CAPABILITY_REQUIRED" });
+        await expect(f.rpc("session.watchDirectory", { enabled: true }, undefined, { ...reader, protocolVersion: 1 }))
+            .rejects.toMatchObject({ code: "CAPABILITY_REQUIRED" });
+        await expect(f.rpc("session.watchDirectory", { enabled: true }, undefined, { ...reader, subjectId: "approver" }))
+            .rejects.toMatchObject({ code: "SCOPE_REQUIRED" });
+        await expect(f.rpc("session.watchDirectory", { enabled: true, sessionId: f.host.legacySessionId }, undefined, reader))
+            .rejects.toMatchObject({ code: "INVALID_PARAMS" });
+        expect(watchSessionDirectory).not.toHaveBeenCalled();
+        await expect(f.rpc("session.watchDirectory", { enabled: true }, undefined, reader)).resolves.toEqual({ watching: true });
+        await expect(f.rpc("session.watchDirectory", { enabled: false }, undefined, reader)).resolves.toEqual({ watching: false });
+        expect(watchSessionDirectory.mock.calls).toEqual([[true], [false]]);
+        expect(f.runtimeFactory).not.toHaveBeenCalled();
+    });
+    it("requires negotiated scope and never loads a runtime for a stale steer target", async () => {
+        const f = await fixture();
+        const sessionId = (await f.create("steer-session")).session.sessionId;
+        const input = { sessionId, turnId: "stale-turn", prompt: "Continue the original task" };
+        const capabilities = new Set([SESSION_CATALOG_CAPABILITY, TURN_STEER_CAPABILITY]);
+        const writer = f.context("writer", { protocolVersion: 2, capabilities });
+        const reader = f.context("reader", { protocolVersion: 2, capabilities });
+        await expect(f.rpc("session.steerTurn", input, "no-capability", f.context("writer", { protocolVersion: 2 })))
+            .rejects.toMatchObject({ code: "CAPABILITY_REQUIRED" });
+        await expect(f.rpc("session.steerTurn", input, "no-scope", reader)).rejects.toMatchObject({ code: "SCOPE_REQUIRED" });
+        await expect(f.rpc("session.steerTurn", input, "stale-target", writer)).rejects.toMatchObject({ code: "STEER_TARGET_NOT_ACTIVE" });
+        expect(f.runtimeFactory).not.toHaveBeenCalled();
+        expect(f.store.getCommandReceipt("writer", "stale-target")).toBeUndefined();
+    });
+    it("returns the original steer disposition on retry and receipt readback", async () => {
+        const f = await fixture();
+        const sessionId = (await f.create("steer-session")).session.sessionId;
+        const context = f.context("writer", { protocolVersion: 2, capabilities: new Set([SESSION_CATALOG_CAPABILITY, TURN_STEER_CAPABILITY]) });
+        const { turnId } = await f.rpc("session.startTurn", { sessionId, prompt: "Original" }, "original", context) as { turnId: string };
+        const method = "session.steerTurn";
+        const commandId = "existing-steer";
+        const input = { sessionId, turnId, prompt: "Follow-up instruction" };
+        f.store.putCommandReceipt({ authSubjectId: "writer", commandId, method,
+            requestHash: f.host.registry.hashRequest(method, input, sessionId), targetSessionId: sessionId, requestFormatVersion: 2,
+            state: "failed", response: { turnId, status: "not_dispatched", reason: "STEER_TARGET_NOT_ACTIVE" } });
+        const response = { sessionId, turnId, status: "not_dispatched", reasonCode: "STEER_TARGET_NOT_ACTIVE",
+            receipt: { commandId, targetSessionId: sessionId, state: "failed" } };
+        expect(await f.rpc(method, input, commandId, context)).toEqual(response);
+        expect(await f.rpc("command.getReceipt", { commandId }, undefined, context)).toMatchObject({ found: true, method, state: "failed", response });
+        expect(f.runtimeFactory).toHaveBeenCalledTimes(1);
+    });
+    it("uses the existing Workspace write grant to expose and deliver native steering", async () => {
+        const original = barrier<ProviderOutcome>();
+        let dispatch: DispatchContext | undefined;
+        const nativeSteer = vi.fn(async (): Promise<ProviderControlOutcome> => ({
+            status: "delivered", evidence: { kind: "native-ack", sourceId: "steer-ack" },
+        }));
+        const f = await fixture({ runtimeOptions: ({ workspace }) => ({
+            canReleaseWorkspace: () => true,
+            adapter: { provider: "codex", workspace: workspace.canonicalRoot,
+                status: async () => ({ provider: "codex", transport: "deterministic", adapterVersion: "fixture", executable: "fixture",
+                    runtimeVersion: "fixture-1", workspace: workspace.canonicalRoot, sandboxRequired: true }),
+                preflight: async () => { throw new Error("Paid preflight forbidden"); },
+                runTurn: async (_id, _prompt, _native, fence) => { dispatch = fence; return original.promise; },
+                interrupt: async () => "unavailable", respondApproval: () => false, steerTurn: nativeSteer,
+            },
+        }) }, true, true);
+        const workspace = f.host.catalog.workspace("workspace-one")!;
+        expect(workspace.capabilities).toContain("workspaceWrite");
+        expect(workspace.capabilities).not.toContain("steerTurn");
+        const provider = f.host.providers.require("instance-codex");
+        f.host.catalog.putProvider({ ...provider, policyCapabilities: [...provider.policyCapabilities, "steerTurn"] });
+        f.host.providers.recordVerification(provider.providerInstanceId, { state: "verified", runtimeVersion: "fixture-1",
+            capabilities: [...provider.verification.capabilities, "steerTurn"] });
+        const sessionId = (await f.create("steer-with-existing-grant")).session.sessionId;
+        const context = f.context("writer", { protocolVersion: 2, capabilities: new Set([SESSION_CATALOG_CAPABILITY, TURN_STEER_CAPABILITY]) });
+        try {
+            const { turnId } = await f.rpc("session.startTurn", { sessionId, prompt: "Original" }, "original", context) as { turnId: string };
+            await vi.waitFor(() => expect(dispatch?.flyxTurnId).toBe(turnId));
+            const runtime = f.host.registry.loaded(sessionId) as SessionOrchestrator;
+            runtime.ingestAdapterEvent(fenceAdapterEvent(dispatch!, { kind: "native_binding", nativeSessionId: "native-thread", nativeTurnId: "native-turn" }));
+            await runtime.ingestion.drain();
+            expect(f.host.snapshot(sessionId)).toMatchObject({ activeTurn: { id: turnId, steerAvailable: true } });
+            const instruct = (commandId: string) => f.rpc("session.steerTurn", { sessionId, turnId, prompt: "Use the original checkout" }, commandId, context);
+            await instruct("workspace-write-granted");
+            await runtime.worker.drainDispatch();
+            expect(f.store.getCommandReceipt("writer", "workspace-write-granted")).toMatchObject({ state: "completed" });
+            f.host.catalog.putWorkspace({ ...workspace, capabilities: workspace.capabilities.filter((value) => value !== "workspaceWrite") });
+            expect(f.host.snapshot(sessionId)).not.toMatchObject({ activeTurn: { steerAvailable: true } });
+            await expect(instruct("workspace-read-only")).rejects.toMatchObject({ code: "TURN_STEER_UNAVAILABLE" });
+            expect(f.store.getCommandReceipt("writer", "workspace-read-only")).toBeUndefined();
+            expect(nativeSteer).toHaveBeenCalledTimes(1);
+        } finally {
+            original.resolve({ status: "completed", providerSessionId: "native-thread", evidence: { kind: "native-terminal", sourceId: "original-result" } });
+            await (f.host.registry.loaded(sessionId) as SessionOrchestrator | undefined)?.worker.drainOperations();
+        }
+    });
     it("keeps access command receipts private when called directly through the catalog port", async () => {
         const f = await fixture();
         f.store.putCommandReceipt({ authSubjectId: "reader", commandId: "access-private", method: "access.deviceRevoke", requestHash: "private-hash", state: "completed", response: { credential: "private-response" } });
@@ -222,6 +321,109 @@ describe("production Host catalog binding", () => {
         // startTurn and approval.respond keep the exact-match guard.
         await expect(f.rpc("session.startTurn", { sessionId: id, prompt: "stale", expectedRevision: trailing }, "stale-start")).rejects.toMatchObject({ code: "SESSION_REVISION_CONFLICT" });
     });
+    it("requires a Turn from negotiated interrupt callers and retains earlier untargeted receipts", async () => {
+        const f = await fixture();
+        const input = { sessionId: f.host.legacySessionId };
+        const older = f.context("writer", { protocolVersion: 2 });
+        const current = f.context("writer", { protocolVersion: 2, capabilities: new Set([SESSION_CATALOG_CAPABILITY, TURN_INTERRUPT_TARGET_CAPABILITY]) });
+        const prior = await f.rpc("session.interrupt", input, "old-interrupt", older);
+        expect(prior).toMatchObject({ status: "already_terminal", receipt: { state: "completed" } });
+        await expect(f.rpc("session.interrupt", input, "old-interrupt", current)).resolves.toEqual(prior);
+        await expect(f.rpc("session.interrupt", input, "missing-target", current)).rejects.toMatchObject({ code: "INTERRUPT_TARGET_REQUIRED" });
+        await expect(f.rpc("session.interrupt", {}, "missing-target-legacy-shape", current)).rejects.toMatchObject({ code: "INTERRUPT_TARGET_REQUIRED" });
+        expect(f.store.getCommandReceipt("writer", "missing-target")).toBeUndefined();
+        expect(f.store.getCommandReceipt("writer", "missing-target-legacy-shape")).toBeUndefined();
+    }, 15_000);
+    it("rechecks the exact interrupt target after an awaited load and replays only its original receipt", async () => {
+        const active = new Map<string, ReturnType<typeof barrier<ProviderOutcome>>>();
+        const nativeInterrupt = vi.fn<NonNullable<ProviderAdapter["deliverControl"]>>().mockResolvedValue({
+            status: "delivered", evidence: { kind: "native-ack", sourceId: "original-interrupt" },
+        });
+        const f = await fixture({ runtimeOptions: ({ workspace }) => ({
+            canReleaseWorkspace: () => true,
+            adapter: { provider: "codex", workspace: workspace.canonicalRoot,
+                status: async () => ({ provider: "codex", transport: "deterministic", adapterVersion: "fixture", executable: "fixture",
+                    runtimeVersion: "fixture-1", workspace: workspace.canonicalRoot, sandboxRequired: true }),
+                preflight: async () => { throw new Error("Paid preflight forbidden"); },
+                runTurn: (turnId) => {
+                    const finished = barrier<ProviderOutcome>();
+                    active.set(turnId, finished);
+                    return finished.promise;
+                },
+                interrupt: async () => "unavailable", respondApproval: () => false, deliverControl: nativeInterrupt,
+            },
+        }) }, true, true);
+        const sessionId = (await f.create("interrupt-session")).session.sessionId;
+        const context = f.context("writer", { protocolVersion: 2, capabilities: new Set([SESSION_CATALOG_CAPABILITY, TURN_INTERRUPT_TARGET_CAPABILITY]) });
+        const entered = barrier<void>();
+        const release = barrier<void>();
+        const queue = new HostTurnQueue({ store: f.store, admissionReady: () => false,
+            promote: async () => { throw new Error("Test controls queue admission"); } });
+        queue.start(); cleanup.push(() => queue.seal());
+        const start = async (commandId: string) => {
+            const result = await f.rpc("session.startTurn", { sessionId, prompt: commandId }, commandId, context) as { turnId: string };
+            await vi.waitFor(() => expect(active.has(result.turnId)).toBe(true));
+            return result.turnId;
+        };
+        const finish = (turnId: string, status: "completed" | "cancelled") => active.get(turnId)?.resolve({
+            status, providerSessionId: "interrupt-fixture-thread", evidence: { kind: "native-terminal", sourceId: `terminal-${turnId}` },
+        });
+        try {
+            expect(f.host.capabilities()).toContain(TURN_INTERRUPT_TARGET_CAPABILITY);
+            const first = await start("first-turn");
+            const runtime = f.host.registry.loaded(sessionId) as SessionOrchestrator;
+            const load = f.host.registry.ensureLoaded.bind(f.host.registry);
+            const loading = vi.spyOn(f.host.registry, "ensureLoaded").mockImplementationOnce(async (...args) => {
+                entered.resolve();
+                await release.promise;
+                return load(...args);
+            });
+            const input = { sessionId, turnId: first, expectedRevision: 0 };
+            const late = expect(f.rpc("session.interrupt", input, "delayed-interrupt", context))
+                .rejects.toMatchObject({ code: "INTERRUPT_TARGET_NOT_ACTIVE", retryable: false });
+            await entered.promise;
+            loading.mockRestore();
+
+            const accepted = await f.rpc("session.interrupt", input, "original-interrupt", context);
+            expect(accepted).toMatchObject({ turnId: first, status: "accepted", receipt: { commandId: "original-interrupt" } });
+            await runtime.worker.drainDispatch();
+            expect(nativeInterrupt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ flyxTurnId: first }),
+                { kind: "interrupt_turn", reason: "user_interrupt" });
+            finish(first, "cancelled");
+            await runtime.worker.drainOperations();
+
+            const second = await start("second-turn");
+            f.store.commitEvent(sessionId, "approval.requested", { approvalId: "second-approval" }, {
+                activityState: "waiting_approval", turnId: second, turnStatus: "waiting_approval",
+                approval: { approvalId: "second-approval", sessionId, turnId: second, toolUseId: "second-tool", version: 0,
+                    status: "pending", request: { toolName: "Bash", input: { command: "git status" } }, createdAt: new Date().toISOString() },
+            });
+            queue.enqueue({ authSubjectId: "writer", commandId: "next-queue", requestHash: "fixture-queue" }, { sessionId, prompt: "Next task" });
+            const before = f.store.getSnapshot(sessionId);
+            release.resolve();
+            await late;
+            await expect(f.rpc("session.interrupt", { turnId: first }, "missing-session", context)).rejects.toMatchObject({ code: "INVALID_PARAMS" });
+            await expect(f.rpc("session.interrupt", input, "already-ended", context)).rejects.toMatchObject({ code: "INTERRUPT_TARGET_NOT_ACTIVE" });
+            await expect(f.rpc("session.interrupt", { ...input, turnId: second }, "original-interrupt", context)).rejects.toMatchObject({ code: "COMMAND_ID_REUSED" });
+            const prior = f.store.getCommandReceipt("writer", "original-interrupt")!;
+            expect(await f.rpc("session.interrupt", input, "original-interrupt", context)).toMatchObject({
+                turnId: first, receipt: { commandId: "original-interrupt", state: prior.state },
+            });
+            expect(await f.rpc("command.getReceipt", { commandId: "original-interrupt" }, undefined, context))
+                .toMatchObject({ found: true, response: { turnId: first } });
+            expect(f.store.getCommandReceipt("writer", "delayed-interrupt")).toBeUndefined();
+            expect(runtime.execution.forCommand("writer", "delayed-interrupt")).toEqual([]);
+            expect(f.store.getSnapshot(sessionId)).toEqual(before);
+            expect(before).toMatchObject({ activeTurn: { id: second, status: "waiting_approval" },
+                pendingApprovals: [{ approvalId: "second-approval", status: "pending", version: 0 }] });
+            expect(queue.list(sessionId)).toMatchObject({ paused: false, items: [{ state: "queued" }] });
+            expect(nativeInterrupt).toHaveBeenCalledTimes(1);
+        } finally {
+            release.resolve();
+            for (const turnId of active.keys()) finish(turnId, "completed");
+            await (f.host.registry.loaded(sessionId) as SessionOrchestrator | undefined)?.worker.drainOperations();
+        }
+    }, 15_000);
     it("reads persisted terminal receipts for unloaded/archived targets and never crosses V1 hashes", async () => {
         const f = await fixture();
         const second = (await f.create("second")).session;

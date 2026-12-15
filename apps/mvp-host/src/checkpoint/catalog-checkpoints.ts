@@ -1,4 +1,3 @@
-import { CHECKPOINT_DIFF_CAPABILITY } from "@flyx/mvp-protocol";
 import type { RpcDomainPort } from "../api/rpc-dispatcher.js";
 import type { HostCatalog } from "../catalog/host-catalog.js";
 import type { ManagedGitRunner } from "../lifecycle/managed-git-runner.js";
@@ -43,13 +42,14 @@ export async function createCatalogCheckpoints(catalog: HostCatalog, views: Host
     },
     previewAborted: (sessionId, actorId) => { const host = runtime(sessionId); const lease = host.workspaceLease; if (lease && host.finishCheckpointPreview(lease.operationId, actorId)) host.releaseCheckpointLease(lease.operationId, actorId); },
     previewCreated: (sessionId, actorId, expiresAt) => { const host = runtime(sessionId); const lease = host.workspaceLease; if (lease && host.finishCheckpointPreview(lease.operationId, actorId)) host.bindCheckpointPreviewExpiry(lease.operationId, expiresAt, actorId); },
+    wakeRevertWorker: (sessionId) => { const host = catalog.registry.loaded(sessionId); if (host instanceof SessionOrchestrator) host.worker.wake(); },
     ...(revert ? { revert } : {}),
     ...(captureNativeAnchor ? { captureNativeAnchor } : {}),
     ...(runner ? { restoreOptions: { spawnHelper: runner.helperLauncher(), runGit: runner.restoreGitRunner() } } : {}),
   });
   const port: RpcDomainPort = {
     methodScopes: CHECKPOINT_RPC_SCOPES, ready: () => catalog.store.db.open,
-    capabilities: () => runner ? [CHECKPOINT_DIFF_CAPABILITY] : [],
+    capabilities: () => runner ? checkpoints.transportCapabilities() : [],
     dispatch: (frame, context) => checkpoints.dispatchCheckpoint(frame, {
       ...context,
       assertAuthorized: (method) => context.assertAuthorized(method),

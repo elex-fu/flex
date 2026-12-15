@@ -7,6 +7,7 @@ import { openOwned } from "../storage/open-store.js";
 import { invalidateCatalogResourceReadiness } from "./catalog-read-bootstrap.js";
 import { createHostCatalogBindings, createHostCatalogReadBindings, type HostCatalog } from "./host-catalog.js";
 import { readHostCatalogBootstrap, storedCatalogConfiguration } from "./local-host-configuration.js";
+import { parseLocalProviderInstance } from "../provider/provider-instance-registry.js";
 
 const cleanup: Array<() => void> = [];
 afterEach(() => { for (const close of cleanup.splice(0).reverse()) close(); });
@@ -17,6 +18,32 @@ function fixture() {
   const store = openOwned({ databasePath: owner.databasePath, owner }); cleanup.push(() => { if (store.db.open) store.close(); owner.release(); });
   return { root, workspace, store, owner };
 }
+
+it.each(["claude", "codex"] as const)("persists %s runtime parameters across reload and withdraws verification when they change", async (kind) => {
+  const f = fixture(), executable = join(f.root, "codex"); writeFileSync(executable, ""); chmodSync(executable, 0o755);
+  const provider = { providerInstanceId: `configured-${kind}`, provider: kind, executable, config: { model: "fixture-model", effort: "high" as const, turnTimeoutMs: 120_000, ...(kind === "claude" ? { maxTurns: 6, maxBudgetUsd: 0.5 } : {}) } };
+  const catalog = await createHostCatalogBindings({ store: f.store, owner: f.owner, readOnlyGit: (async () => ({ stdout: `${f.workspace}\n` })) as never,
+    configuration: { workspaces: [{ workspaceId: "workspace", root: f.workspace }], providerInstances: [provider] },
+    initialLegacySession: { workspaceId: "workspace", providerInstanceId: provider.providerInstanceId } });
+  expect(storedCatalogConfiguration(catalog.catalog).providerInstances![0]!.config).toMatchObject(provider.config);
+  catalog.providers.recordVerification(provider.providerInstanceId, { state: "verified", runtimeVersion: "fixture", capabilities: [] });
+  expect(catalog.providers.registerLocal(provider).verification.state).toBe("verified");
+  expect(catalog.providers.registerLocal({ ...provider, config: { ...provider.config, effort: "low" } }).verification.state).toBe("unverified");
+  catalog.providers.recordVerification(provider.providerInstanceId, { state: "verified", runtimeVersion: "fixture", capabilities: [] });
+  expect(catalog.providers.registerLocal({ ...provider, config: { ...provider.config, effort: "low", turnTimeoutMs: 240_000 } }).verification.state).toBe("unverified");
+  await catalog.closeAndWait();
+});
+
+it("rejects unsupported or invalid runtime parameters before writing a Provider", () => {
+  const base = { providerInstanceId: "provider", provider: "codex" as const, executable: "/fixture" };
+  for (const config of [{ turnTimeoutMs: 0 }, { turnTimeoutMs: 86_400_001 }, { maxBudgetUsd: 1 }, { maxTurns: 2 }]) {
+    expect(() => parseLocalProviderInstance({ ...base, config })).toThrow();
+  }
+  expect(() => parseLocalProviderInstance({ ...base, provider: "claude", config: { effort: "ultra" } })).toThrow("PROVIDER_EFFORT_UNSUPPORTED");
+  for (const config of [{ maxBudgetUsd: -1 }, { maxBudgetUsd: Number.NaN }, { maxTurns: 0 }, { maxTurns: 1.5 }]) {
+    expect(() => parseLocalProviderInstance({ ...base, provider: "claude", config })).toThrow();
+  }
+});
 
 it("keeps existing original Session resources when CLI defaults choose another workspace or Provider", async () => {
   const f = fixture();

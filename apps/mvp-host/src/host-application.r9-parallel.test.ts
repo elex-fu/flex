@@ -1,9 +1,10 @@
+import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { SESSION_CATALOG_CAPABILITY, WORKTREE_CAPABILITY } from "@flyx/mvp-protocol";
 import { createHostApplication } from "./host-application.js";
 import { parseConnectivityConfig } from "./connectivity/config.js";
@@ -16,6 +17,7 @@ import { openOwned } from "./storage/open-store.js";
 import { inspectCatalogStartupReadiness } from "./session/catalog-startup-readiness.js";
 import { SessionOrchestrator } from "./session/orchestrator.js";
 import { temporaryRepository, removeFixture } from "./checkpoint/test-support.js";
+import { WorkspaceLease } from "./workspace/workspace-lease.js";
 import { WorkspaceRegistry } from "./workspace/workspace-registry.js";
 import { fixtureTreeStopBackend, rawWorkspaceGitQuery, trustedFixtureGit } from "./test-support/managed-git-fixtures.js";
 import type { ProviderAdapter, ProviderOutcome } from "./provider/types.js";
@@ -54,11 +56,11 @@ async function fixture() {
   const outcome: ProviderOutcome = { status: "completed", providerSessionId: "fixture-native", evidence: { kind: "native-terminal", sourceId: "a11-fixture-result" } };
   // Per-checkout adapter state: the shared overlap gate proves the two Turns
   // really executed concurrently; the hold gate pins the main checkout lease
-  // while an excluded same-checkout Session attempts to start a Turn.
+  // while other Sessions request Turns on the same checkout.
   const entered: string[] = [];
   const adapterCalls = new Map<string, number>();
   const runs = new Map<string, Promise<ProviderOutcome>>();
-  let overlapProved = false, excludedInvoked = false, holdEntered = false;
+  let overlapProved = false, holdEntered = false;
   const overlapGate = deferred(), holdRelease = deferred();
   const applyFixtureFiles = async (prompt: string, checkoutRoot: string) => {
     if (prompt.includes("a11-parallel-main")) await writeFile(join(checkoutRoot, "parallel-main.txt"), "main\n");
@@ -95,7 +97,6 @@ async function fixture() {
         runs.set("hold", parked);
         return { outcome: parked };
       }
-      excludedInvoked = true;
       return { outcome: Promise.resolve(outcome) };
     },
     runTurn: async (_turnId: string, prompt: string) => { await applyFixtureFiles(prompt, checkoutRoot); return outcome; },
@@ -123,6 +124,8 @@ async function fixture() {
   };
   await activateWorkspace("workspace", "a11-main");
   store.createDevice({ id: "actor", hostId: identity.hostId, platform: "test", credentialKind: "browser-session", credentialRevision: 0, scopes: ["session:read", "session:write"], createdAt: new Date().toISOString() });
+  // Commands below use the in-process Host ports. A bound HTTP socket is unnecessary.
+  vi.spyOn(application.server, "start").mockResolvedValue("http://127.0.0.1:0");
   await application.start();
   const legacySessionId = application.catalog.legacySessionId;
   const catalogContext = {
@@ -136,6 +139,12 @@ async function fixture() {
   const startTurn = async (sessionId: string, commandId: string, prompt: string) => {
     const result = await application.catalog.dispatchCatalog({ id: randomUUID(), method: "session.startTurn", commandId, payload: { sessionId, prompt } }, catalogContext);
     if (!result.handled) throw new Error("TURN_NOT_HANDLED");
+    return result.payload as { turnId: string };
+  };
+  const interrupt = async (sessionId: string, commandId: string) => {
+    const result = await application.catalog.dispatchCatalog({ id: randomUUID(), method: "session.interrupt", commandId, payload: { sessionId } }, catalogContext);
+    if (!result.handled) throw new Error("INTERRUPT_NOT_HANDLED");
+    return result.payload as { turnId: string; status: string };
   };
   const drain = async (sessionId: string) => {
     const runtime = application.catalog.registry.loaded(sessionId) as SessionOrchestrator;
@@ -151,26 +160,28 @@ async function fixture() {
   const worktreeDevice = application.devices.createBrowserDevice({ scopes: ["session:read", "session:write"] });
   const worktreeLease = application.devices.openLease(worktreeDevice.id, { kind: "direct", generation: 1, protocolVersion: 2, capabilities: [WORKTREE_CAPABILITY], close: () => {} });
   const worktreeActor = { subjectId: worktreeDevice.id, leaseId: worktreeLease.leaseId, transportGeneration: 1, protocolVersion: 2, capabilities: new Set([WORKTREE_CAPABILITY]) };
-  return { application, store, root, workspace, owner, management, legacySessionId, catalogContext, createSession, startTurn, drain, turnRow, captures, events,
-    worktreeActor, activateWorkspace, parallelPair, entered, adapterCalls, runs, overlapGate, holdRelease, hold: () => holdEntered, overlap: () => overlapProved, excluded: () => excludedInvoked };
+  return { application, store, root, workspace, owner, management, legacySessionId, catalogContext, createSession, startTurn, interrupt, drain, turnRow, captures, events,
+    worktreeActor, activateWorkspace, parallelPair, entered, adapterCalls, runs, overlapGate, holdRelease, hold: () => holdEntered, overlap: () => overlapProved };
 }
 
 describe("A11 independent checkout parallelism in activated production main", { timeout: 180_000 }, () => {
-  it("overlaps turns across a real managed worktree and the main checkout, excludes a same-checkout session, and isolates durable rows", async () => {
+  it("runs independent checkouts while same-checkout Turns remain queued and cancellable", async () => {
     const f = await fixture();
+    const { worktrees } = f.application;
+    assert.ok(worktrees);
     // Create the managed worktree through the device-command production entry;
     // the scheduler auto-dispatches the accepted intent after commit.
-    const created = await f.application.worktrees.command("worktree.create", { sessionId: f.legacySessionId, repositoryId: "repo-one" }, "a11-create-worktree", f.worktreeActor);
+    const created = await worktrees.command("worktree.create", { sessionId: f.legacySessionId, repositoryId: "repo-one" }, "a11-create-worktree", f.worktreeActor);
     expect(created.receiptState).toBe("accepted");
     let worktreeState = "";
     for (let attempt = 0; attempt < 300; attempt++) {
-      const operation = f.application.worktrees.getOperation({ sessionId: f.legacySessionId, operationId: created.operation.operationId }, f.worktreeActor) as { operation: { state: string; errorCode?: string } };
+      const operation = worktrees.getOperation({ sessionId: f.legacySessionId, operationId: created.operation.operationId }, f.worktreeActor) as { operation: { state: string; errorCode?: string } };
       worktreeState = operation.operation.state;
       if (["completed", "outcome_unknown", "failed"].includes(worktreeState)) break;
       await delay(100);
     }
     expect(worktreeState).toBe("completed");
-    const worktreeRecord = f.application.worktrees.store.require(created.worktree.worktreeId);
+    const worktreeRecord = worktrees.store.require(created.worktree.worktreeId);
     expect(worktreeRecord.path).not.toBe(f.workspace);
     // The managed checkout really materialized the tracked repository state.
     expect(await readFile(join(worktreeRecord.path, "tracked.txt"), "utf8")).toBe("committed\n");
@@ -178,7 +189,8 @@ describe("A11 independent checkout parallelism in activated production main", { 
 
     // Two Sessions on two independent checkouts.
     const main = f.legacySessionId, worktreeSession = (await f.createSession("a11-create-worktree-session", worktreeRecord.workspaceId)).session.sessionId;
-    const excluded = (await f.createSession("a11-create-excluded-session", "workspace")).session.sessionId;
+    const waiting = (await f.createSession("a11-create-waiting-session", "workspace")).session.sessionId;
+    const cancelling = (await f.createSession("a11-create-cancelling-session", "workspace")).session.sessionId;
     f.parallelPair.main = main; f.parallelPair.worktree = worktreeSession;
     await f.management.close();
 
@@ -201,30 +213,58 @@ describe("A11 independent checkout parallelism in activated production main", { 
     // Durable rows stay per-Session: captures, turn events, no cross-talk.
     expect(f.captures(main).map((row) => row.phase)).toEqual(["before", "after"]);
     expect(f.captures(worktreeSession).map((row) => row.phase)).toEqual(["before", "after"]);
-    expect(f.captures(excluded)).toHaveLength(0);
+    expect(f.captures(waiting)).toHaveLength(0);
     const TERMINAL_TURN_EVENTS = ["turn.completed", "turn.reconciled"] as const;
     const mainEvents = f.events(main).map((row) => row.type);
     const worktreeEvents = f.events(worktreeSession).map((row) => row.type);
     expect(mainEvents.some((type) => (TERMINAL_TURN_EVENTS as readonly string[]).includes(type))).toBe(true);
     expect(worktreeEvents.some((type) => (TERMINAL_TURN_EVENTS as readonly string[]).includes(type))).toBe(true);
-    expect(f.events(excluded).map((row) => row.type)).not.toContain("turn.completed");
+    expect(f.events(waiting).map((row) => row.type)).not.toContain("turn.completed");
 
-    // Mutual exclusion: hold the main checkout's lease with an in-flight Turn,
-    // then attempt a same-checkout Turn from another Session.
-    const holdDispatch = (async () => { await f.startTurn(main, "a11-turn-hold", "a11-hold holds the main checkout"); })();
+    // Two waiters on one busy checkout cannot take the other execution slot.
+    await f.startTurn(main, "a11-turn-hold", "a11-hold holds the main checkout");
     for (let attempt = 0; attempt < 600 && !f.hold(); attempt++) await delay(25);
     expect(f.hold()).toBe(true);
-    await f.startTurn(excluded, "a11-turn-excluded", "a11-excluded must never run");
-    await f.drain(excluded);
-    expect(f.turnRow(excluded, "a11-turn-excluded")?.status).toBe("failed");
-    expect(f.adapterCalls.get(excluded)).toBeUndefined();
-    expect(f.excluded()).toBe(false);
-    expect(f.captures(excluded)).toHaveLength(0);
-    // The held Turn is unaffected by the excluded attempt and completes once released.
+    const waitTurn = await f.startTurn(waiting, "a11-turn-waiting", "a11-wait for the same checkout");
+    const cancelTurn = await f.startTurn(cancelling, "a11-turn-cancelling", "a11-cancel while waiting");
+    await f.startTurn(worktreeSession, "a11-turn-independent", "a11-independent while the main checkout is busy");
+    await f.drain(worktreeSession);
+    expect(f.turnRow(worktreeSession, "a11-turn-independent")?.status).toBe("completed");
+    expect(f.turnRow(main, "a11-turn-hold")?.status).toBe("running");
+    expect(f.turnRow(waiting, "a11-turn-waiting")).toEqual({ id: waitTurn.turnId, status: "queued" });
+    expect(f.turnRow(cancelling, "a11-turn-cancelling")).toEqual({ id: cancelTurn.turnId, status: "queued" });
+    expect(f.adapterCalls.get(waiting)).toBeUndefined();
+    expect(f.captures(waiting)).toHaveLength(0);
+
+    expect(await f.interrupt(cancelling, "a11-cancel-queued")).toMatchObject({ turnId: cancelTurn.turnId, status: "cancelled" });
+    await f.drain(cancelling);
+    expect(f.turnRow(cancelling, "a11-turn-cancelling")).toEqual({ id: cancelTurn.turnId, status: "cancelled" });
+    expect(f.adapterCalls.get(cancelling)).toBeUndefined();
+    expect(f.captures(cancelling)).toHaveLength(0);
+
+    // Releasing the original hold admits one dispatch with the earlier accepted Turn ID.
     f.holdRelease.resolve();
     await f.runs.get("hold")!;
-    await holdDispatch;
     await f.drain(main);
+    await f.drain(waiting);
     expect(f.turnRow(main, "a11-turn-hold")?.status).toBe("completed");
+    expect(f.turnRow(waiting, "a11-turn-waiting")).toEqual({ id: waitTurn.turnId, status: "completed" });
+    expect(f.adapterCalls.get(waiting)).toBe(1);
+    expect(f.captures(waiting).map((row) => [row.phase, row.turn_id])).toEqual([["before", waitTurn.turnId], ["after", waitTurn.turnId]]);
+
+    // Stop a Session while its accepted intent is still waiting for the actual file lease.
+    const stopping = (await f.createSession("a11-create-stopping-session", "workspace")).session.sessionId;
+    const held = WorkspaceLease.acquire({ workspace: f.workspace, owner: f.owner });
+    try {
+      const stopTurn = await f.startTurn(stopping, "a11-turn-stopping", "a11-stop while waiting");
+      const runtime = f.application.catalog.registry.loaded(stopping) as SessionOrchestrator;
+      expect(f.turnRow(stopping, "a11-turn-stopping")).toEqual({ id: stopTurn.turnId, status: "queued" });
+      expect(await runtime.closeAndWait()).toMatchObject({ clean: true, producerStopped: true });
+      expect(f.store.getCommandReceipt("actor", "a11-turn-stopping")?.response).toMatchObject({
+        turnId: stopTurn.turnId, status: "failed", evidence: { kind: "not-dispatched" },
+      });
+      expect(f.adapterCalls.get(stopping)).toBeUndefined();
+      held.assertActive();
+    } finally { held.release(); }
   });
 });

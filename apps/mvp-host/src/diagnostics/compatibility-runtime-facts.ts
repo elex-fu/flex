@@ -18,8 +18,8 @@ import type { NativeTurnObservation } from "../provider/native-history.js";
 import { CompatibilityEvidenceRecorder, compatibilityEvidenceHash, type NativeCompatibilityArtifact, type NativeCompatibilityEvidence } from "./compatibility-evidence.js";
 import { compatibilityCanonicalJson, compatibilityDigest } from "./compatibility-integrity.js";
 import { COMPATIBILITY_SCENE_VERSION } from "./compatibility-readiness.js";
-import { sceneSegments } from "./compatibility-scenes.js";
-import { resolveManagedNativeProvenance, compatibilityInteractionAnchor, confirmedCompatibilityApprovalInteractions, resolveCompatibilityReconnectPin, resolveCompatibilityResumePin } from "./managed-native-provenance.js";
+import { COMPATIBILITY_STEER_SCENE_VERSION, sceneSegmentCommandIds, sceneSegments } from "./compatibility-scenes.js";
+import { resolveManagedNativeProvenance, compatibilityInteractionAnchor, confirmedCompatibilityApprovalInteractions, resolveCompatibilityReconnectPin, resolveCompatibilityResumePin, resolveCompatibilitySteerPin } from "./managed-native-provenance.js";
 import { measureRuntimeFile, measuredHostBuildDigest, type PlannedNativeArtifact } from "./planned-native-artifact.js";
 
 const fail = (code: string): never => { throw new OperationsError(code); };
@@ -149,6 +149,7 @@ export function createCompatibilityCommittedRecorder(options: {
 }) {
   const sceneVersion = options.sceneVersion ?? COMPATIBILITY_SCENE_VERSION;
   if (sceneSegments(sceneVersion) === undefined) fail("COMPATIBILITY_SCENE_VERSION_UNSUPPORTED");
+  const [steerStartCommandId] = sceneVersion === COMPATIBILITY_STEER_SCENE_VERSION ? sceneSegmentCommandIds(sceneVersion, options.runId, "steer") : [];
   const contexts = new Map<string, DispatchContext>();
   const recorder = new CompatibilityEvidenceRecorder(options.path, true, options.runId, { domain: "isolated-real", identity: options.identity,
     artifact: () => options.facts.measure(), sceneVersion, entryDigest: options.entryDigest,
@@ -174,6 +175,15 @@ export function createCompatibilityCommittedRecorder(options: {
               ...(facts.provider === "claude" ? { nativeResultId: facts.nativeSourceId } : { nativeTurnId: String(facts.binding.native_turn_id) }),
               nativeSessionId: String(facts.binding.native_session_id), attemptId: context.attemptId, launchRef: facts.matches[0]!.id, stopRef: facts.matches[0]!.id,
               evidenceCode: completed ? "NATIVE_TERMINAL_COMPLETED" : "NATIVE_TERMINAL_FAILED" });
+        if (completed && steerStartCommandId && facts.provider === "codex" && typeof facts.binding.native_session_id === "string" && typeof facts.binding.native_turn_id === "string") {
+          const steer = resolveCompatibilitySteerPin(options.db, context, facts.binding.native_session_id, facts.binding.native_turn_id, facts.source.sequence);
+          if (steer?.commandId === `${steerStartCommandId}-steer`) {
+            await recorder.record({ provider: "codex", kind: "steer", capability: "steer", result: "passed",
+              nativeEvent: "turn/steer", nativeSourceId: facts.nativeSourceId, nativeTurnId: facts.binding.native_turn_id,
+              nativeSessionId: String(facts.binding.native_session_id), attemptId: context.attemptId, launchRef: facts.matches[0]!.id, stopRef: facts.matches[0]!.id,
+              evidenceCode: "NATIVE_STEER_VERIFIED" });
+          }
+        }
         if (completed && resolveCompatibilityReconnectPin(options.db, context, String(facts.binding.native_session_id))) {
           await recorder.record({ provider: facts.provider, kind: "reconnect", capability: "reconnect", result: "passed",
             nativeEvent: facts.provider === "claude" ? "result" : "turn/completed", nativeSourceId: facts.nativeSourceId,
@@ -240,14 +250,14 @@ export function createCompatibilityCommittedRecorder(options: {
 
   /** The shared fact chain behind both committed-stop and recovery-inspection evidence. */
   async function collectStopFacts(context: DispatchContext): Promise<{
-    binding: Record<string, unknown>; source: { type: string; payload: { terminalEvidence?: { kind?: string; sourceId?: string }; dispatchContext?: unknown } };
+    binding: Record<string, unknown>; source: { type: string; sequence: number; payload: { terminalEvidence?: { kind?: string; sourceId?: string }; dispatchContext?: unknown } };
     artifact: NativeCompatibilityArtifact; matches: Array<{ id: string }>; nativeSourceId: string; provider: "claude" | "codex";
   }> {
     options.assertSceneObservation(context);
     const binding = options.db.prepare("SELECT * FROM native_turn_bindings WHERE turn_id=? AND attempt_id=?").get(context.flyxTurnId, context.attemptId) as Record<string, unknown> | undefined;
     if (!binding) return fail("COMPATIBILITY_NATIVE_BINDING_MISMATCH");
-    const events = options.db.prepare(`SELECT type,payload_json FROM session_events WHERE session_id=? AND type IN ('turn.completed','turn.failed','turn.cancelled')
-      AND json_extract(payload_json,'$.dispatchContext.flyxTurnId')=? AND json_extract(payload_json,'$.dispatchContext.attemptId')=?`).all(context.sessionId, context.flyxTurnId, context.attemptId) as Array<{ type: string; payload_json: string }>;
+    const events = options.db.prepare(`SELECT type,sequence,payload_json FROM session_events WHERE session_id=? AND type IN ('turn.completed','turn.failed','turn.cancelled')
+      AND json_extract(payload_json,'$.dispatchContext.flyxTurnId')=? AND json_extract(payload_json,'$.dispatchContext.attemptId')=?`).all(context.sessionId, context.flyxTurnId, context.attemptId) as Array<{ type: string; sequence: number; payload_json: string }>;
     const originals = events.map((event) => ({ ...event, payload: JSON.parse(event.payload_json) as { terminalEvidence?: { kind?: string; sourceId?: string }; dispatchContext?: unknown } }))
       .filter((event) => event.payload.terminalEvidence?.kind === "native-terminal" && event.payload.terminalEvidence.sourceId && compatibilityCanonicalJson(event.payload.dispatchContext) === compatibilityCanonicalJson(context));
     if (originals.length !== 1) return fail("COMPATIBILITY_ORIGINAL_NATIVE_EVENT_MISSING");

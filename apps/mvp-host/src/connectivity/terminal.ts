@@ -78,7 +78,7 @@ async function askTerminal(prompt: string, signal: AbortSignal): Promise<string>
 }
 
 export type HostActivationCommand = { kind: "activation"; command: ActivationCliCommand; argv: readonly string[] };
-export type HostCommand = { kind: "start" | "help" | "devices-list" | "devices-revoke-all" | "identity-show" | "identity-rotate" }
+export type HostCommand = { kind: "start" | "help" | "devices-list" | "devices-revoke-all" | "identity-show" | "identity-rotate" | "owner-reclaim" }
   | { kind: "devices-revoke"; deviceId: string } | RecoveryCliCommand | HostOperationsCliCommand | CatalogImportCliCommand | HostActivationCommand;
 
 export function parseHostCommand(args: readonly string[]): HostCommand {
@@ -105,8 +105,9 @@ export function parseHostCommand(args: readonly string[]): HostCommand {
   if (args.length === 2 && args[0] === "devices" && args[1] === "revoke-all") return { kind: "devices-revoke-all" };
   if (args.length === 2 && args[0] === "identity" && args[1] === "show") return { kind: "identity-show" };
   if (args.length === 2 && args[0] === "identity" && args[1] === "rotate") return { kind: "identity-rotate" };
+  if (args.length === 2 && args[0] === "owner" && args[1] === "reclaim") return { kind: "owner-reclaim" };
   if (args.length === 3 && args[0] === "devices" && args[1] === "revoke" && /^[a-zA-Z0-9_-]{1,128}$/.test(args[2]!)) {
     return { kind: "devices-revoke", deviceId: args[2]! };
   }
-  throw new Error(`Usage: start | devices list | devices revoke <deviceId> | devices revoke-all | identity show | identity rotate | ${HOST_OPERATIONS_CLI_USAGE} | ${CATALOG_IMPORT_CLI_USAGE} | activation verify|activate|inspect`);
+  throw new Error(`Usage: start | devices list | devices revoke <deviceId> | devices revoke-all | identity show | identity rotate | owner reclaim | ${HOST_OPERATIONS_CLI_USAGE} | ${CATALOG_IMPORT_CLI_USAGE} | activation verify|activate|inspect`);
 }

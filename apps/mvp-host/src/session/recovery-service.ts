@@ -175,8 +175,7 @@ export class RecoveryService {
     try { native = target.nativeHandle && this.options.inspectNative ? await this.options.inspectNative(target.nativeHandle) : { state: "unknown", reason: "native_history_inspection_unavailable" }; }
     catch { nativeInspectionFailed = true; native = { state: "unknown", reason: "native_history_read_failed" }; }
     this.assertOpen();
-    const inspection = this.combineInspectionEvidence(target, [...prior, ...(native.inspectionExecution ? [native.inspectionExecution] : [])]);
-    if (inspection) native = { ...native, inspectionExecution: inspection };
+    let inspection = this.combineInspectionEvidence(target, [...prior, ...(native.inspectionExecution ? [native.inspectionExecution] : [])]);
     const assertOriginal = () => {
       const current = this.recovery.target(target.session.id, target.turn.id, target.turn.attemptId);
       const helperIds = this.inspectionIds(target, inspection);
@@ -192,6 +191,8 @@ export class RecoveryService {
     const executionTarget = { ...target, ownerProcesses: target.ownerProcesses.filter((record) => !verifiedHelpers.has(record.id)) };
     try { execution = this.options.inspectExecution ? await this.options.inspectExecution(executionTarget) : defaultExecutionObservation(executionTarget); }
     catch { execution = { state: "unknown", workspaceState: "unknown", reason: "process_inspection_failed" }; }
+    if (execution.inspectionExecution) inspection = this.combineInspectionEvidence(target, [...(inspection ? [inspection] : []), execution.inspectionExecution]);
+    if (inspection) native = { ...native, inspectionExecution: inspection };
     this.assertOpen(); assertOriginal();
     if (nativeInspectionFailed || native.state === "unknown" && native.reason === "native_history_helper_stop_unverified"
       || inspection && (inspection.version !== 1 || inspection.state !== "stopped" || inspection.originalContextDigest !== digest(target.context)

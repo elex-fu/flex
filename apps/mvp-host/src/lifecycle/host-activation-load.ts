@@ -374,7 +374,7 @@ export function newestPassedArtifact(path: string, provider: ProviderInstanceRec
   const required = new Set<string>(["turn"]);
   const scenarios: Readonly<Record<string, string>> = {
     interrupt: "interrupt", interactiveApprovals: "approval", structuredQuestions: "question",
-    resumeConversation: "reconnect", conversationRewind: "rewind",
+    resumeConversation: "reconnect", conversationRewind: "rewind", steerTurn: "steer",
   };
   for (const capability of provider.policyCapabilities) if (scenarios[capability]) required.add(scenarios[capability]!);
   for (const baseline of matches.filter((entry) => entry.kind === "turn" && entry.capability === "turn").reverse()) {

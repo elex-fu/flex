@@ -4,7 +4,7 @@ import { open } from "node:fs/promises";
 import type { AppServerClient } from "../codex/app-server-client.js";
 import { inspectCodexNativeTurn } from "../codex/recovery-reader.js";
 import { digest } from "../storage/recovery-store.js";
-import type { NativeHandle, NativeTurnObservation, NativeInspectionExecutionEvidence } from "./native-history.js";
+import { claudeResultStatus, type ClaudeResultProjection, type NativeHandle, type NativeTurnObservation, type NativeInspectionExecutionEvidence } from "./native-history.js";
 
 export type NativeHistoryManifest = Readonly<{
   source: "real-provider"; state: "verified"; evidenceId: string;
@@ -37,7 +37,7 @@ export type ClaudeTranscriptSource = Readonly<{
   path: string; format: "claude-sdk-result-v1"; runtimeVersion: string;
   sessionId: string; providerInstanceId: string; configurationFingerprint: string;
   /** Trusted original SDK receipt anchors, never inferred from transcript text. */
-  anchor: Readonly<{ contextDigest: string; resultUuid: string; resultDigest: string; interruptAcknowledged?: true }>;
+  anchor: Readonly<{ contextDigest: string; resultUuid: string; resultDigest: string; interruptAcknowledged?: true; claudeResult?: ClaudeResultProjection }>;
 }>;
 export type NativeHistoryReaderFactoryOptions = {
   assertBinding(handle: NativeHandle, checkoutRoot: string): void;
@@ -145,7 +145,7 @@ export class NativeHistoryReaderFactory {
   }
 }
 
-/** Only a byte-exact original result receipt is a terminal anchor. Ordinary assistant text cannot qualify. */
+/** Claude's JSONL binds the attempt's message; the original SDK result alone supplies terminal status. */
 export async function readClaudeTranscript(handle: NativeHandle, source: ClaudeTranscriptSource): Promise<NativeTurnObservation> {
   if (source.format !== "claude-sdk-result-v1" || source.runtimeVersion !== handle.verifiedVersion || source.sessionId !== handle.sessionId
     || source.providerInstanceId !== handle.providerInstanceId || source.configurationFingerprint !== handle.configurationFingerprint
@@ -157,16 +157,16 @@ export async function readClaudeTranscript(handle: NativeHandle, source: ClaudeT
     const bytes = await file.readFile();
     if (bytes.length > 16 * 1024 * 1024) return unknown("claude_transcript_file_unverified");
     const records: unknown[] = bytes.toString("utf8").split("\n").filter((line) => line.trim()).map((line) => JSON.parse(line) as unknown);
-    const matches = records.filter((record) => !!record && typeof record === "object" && (record as { uuid?: unknown }).uuid === source.anchor.resultUuid);
+    const projection = source.anchor.claudeResult;
+    const matches = records.filter((record) => !!record && typeof record === "object" && (record as { uuid?: unknown }).uuid === (projection?.assistantUuid ?? source.anchor.resultUuid));
     if (matches.length !== 1) return unknown("claude_transcript_anchor_missing_or_ambiguous");
     const result = matches[0] as Record<string, unknown>;
-    if (digest(result) !== source.anchor.resultDigest || result.type !== "result" || result.session_id !== handle.nativeSessionId) return unknown("claude_transcript_anchor_mismatch");
-    const aborted = result.terminal_reason === "aborted_tools" || result.terminal_reason === "aborted_streaming";
-    if (aborted && source.anchor.interruptAcknowledged !== true) return unknown("claude_interrupt_receipt_unverified");
-    const status = aborted ? "cancelled"
-      : result.subtype === "success" && result.is_error === false ? "completed"
-      : ["error_during_execution", "error_max_turns", "error_max_budget_usd", "error_max_structured_output_retries"].includes(String(result.subtype)) && result.is_error === true ? "failed" : undefined;
-    if (!status) return unknown("claude_transcript_terminal_status_unverified");
+    if (projection ? result.type !== "assistant" || result.sessionId !== handle.nativeSessionId || result.isSidechain !== false
+      : digest(result) !== source.anchor.resultDigest || result.type !== "result" || result.session_id !== handle.nativeSessionId) return unknown("claude_transcript_anchor_mismatch");
+    const status = projection ? projection.status : claudeResultStatus(result, source.anchor.interruptAcknowledged === true);
+    if (status === "cancelled" && source.anchor.interruptAcknowledged !== true
+      || !projection && (result.terminal_reason === "aborted_tools" || result.terminal_reason === "aborted_streaming") && !status) return unknown("claude_interrupt_receipt_unverified");
+    if (status !== "completed" && status !== "failed" && status !== "cancelled") return unknown("claude_transcript_terminal_status_unverified");
     return { state: "terminal", nativeSessionId: handle.nativeSessionId, status,
       evidence: { kind: "native-terminal", sourceId: source.anchor.resultUuid + ":" + source.anchor.resultDigest, verifiedVersion: handle.verifiedVersion, dispatchContext: handle.context } };
   } finally { await file.close(); }

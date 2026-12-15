@@ -280,7 +280,13 @@ export class AttentionStore {
   }
   get(id: string): AttentionFact | undefined { return this.db.prepare("SELECT * FROM attention_facts WHERE id=? AND host_id=?").get(id, this.hostId) as AttentionFact | undefined; }
   factsForCommit(commitId: string): AttentionFact[] { return this.db.prepare("SELECT * FROM attention_facts WHERE source_commit_id=? AND host_id=? ORDER BY ordinal").all(commitId, this.hostId) as AttentionFact[]; }
-  facts(after = 0, limit = 1000, sessionId?: string): AttentionFact[] { return this.db.prepare("SELECT * FROM attention_facts WHERE host_id=? AND ordinal>?" + (sessionId ? " AND session_id=?" : "") + " ORDER BY ordinal LIMIT ?").all(this.hostId, after, ...(sessionId ? [sessionId] : []), limit) as AttentionFact[]; }
+  facts(after = 0, limit = 1000, sessionId?: string, actionableAt?: string): AttentionFact[] {
+    return this.db.prepare("SELECT * FROM attention_facts WHERE host_id=? AND ordinal>?"
+      + (sessionId ? " AND session_id=?" : "")
+      + (actionableAt ? " AND expires_at>? AND superseded_at IS NULL AND kind<>'completion'" : "")
+      + " ORDER BY ordinal LIMIT ?")
+      .all(this.hostId, after, ...(sessionId ? [sessionId] : []), ...(actionableAt ? [actionableAt] : []), limit) as AttentionFact[];
+  }
   route(fact: AttentionFact): AttentionRoute { return AttentionRouteSchema.parse({ v: 1, hostId: fact.host_id, attentionId: fact.id, sessionId: fact.session_id, ...(fact.turn_id ? { turnId: fact.turn_id } : {}), ...(fact.interaction_id ? { interactionId: fact.interaction_id } : {}), version: fact.version, expiresAt: fact.expires_at }); }
   isCurrent(fact: AttentionFact, now: string): boolean {
     if (fact.expires_at <= now || fact.superseded_at)

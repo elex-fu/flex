@@ -85,7 +85,7 @@ export function inspectCatalogStartupReadiness(host: CatalogFacts, options: Cata
     }
     const covered = new Set([...releases.values()].flatMap((items) => items.flatMap((release) => [...release.records])));
     for (const record of records) {
-      const sameOwner = record.ownerId === host.owner.ownerId && record.ownerGeneration === host.owner.generation;
+      const sameOwner = !host.owner.recoveryOnly && record.ownerId === host.owner.ownerId && record.ownerGeneration === host.owner.generation;
       const local = !options.includeCurrentOwner && sameOwner;
       if (validNotSpawned(record) || journalStopped(record, sameOwner) || covered.has(record.id)) continue;
       if (local && ["launching", "running", "root_exited"].includes(record.state) && record.ownerId && record.runtimeId && record.attemptId
@@ -107,7 +107,13 @@ export function inspectCatalogStartupReadiness(host: CatalogFacts, options: Cata
     for (const operation of db.prepare("SELECT actor_id,command_id,state FROM worktree_operations WHERE state IN ('pending','running','outcome_unknown')").all() as Array<{ actor_id: string; command_id: string; state: string }>) {
       if (operation.state === "outcome_unknown" || !currentCommand(operation.actor_id, operation.command_id)) block("WORKTREE_OPERATION_UNRESOLVED");
     }
-    if (db.prepare("SELECT 1 FROM managed_worktrees WHERE state='blocked' LIMIT 1").get()) block("WORKTREE_OPERATION_UNRESOLVED");
+    if (db.prepare(`SELECT 1 FROM managed_worktrees w WHERE state='blocked' AND NOT EXISTS (
+      SELECT 1 FROM worktree_operations o JOIN command_receipts r ON r.auth_subject_id=o.actor_id AND r.command_id=o.command_id
+      WHERE o.worktree_id=w.worktree_id AND o.kind='create' AND o.state='failed' AND o.stage='not_dispatched'
+        AND o.error_code='WORKTREE_RESTARTED_BEFORE_DISPATCH' AND r.method='worktree.create' AND r.state='failed'
+        AND NOT EXISTS (SELECT 1 FROM worktree_steps s WHERE s.operation_id=o.operation_id)
+        AND NOT EXISTS (SELECT 1 FROM workspaces x WHERE x.id=w.workspace_id)
+    ) LIMIT 1`).get()) block("WORKTREE_OPERATION_UNRESOLVED");
     if (db.prepare("SELECT 1 FROM recovery_operations WHERE phase IN ('marked','checking') LIMIT 1").get()) block("RECOVERY_OPERATION_UNRESOLVED");
     let activation: readonly ActivationResourceReadiness[] | undefined;
     if (options.activationReadiness) {

@@ -4,13 +4,20 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { HostIdentityFileV1 } from "../identity/host-identity.js";
 import { publicHostIdentity } from "../identity/host-identity.js";
 import { assertPrivateDirectory, OperationsError, readPrivateFile, syncDirectory, writePrivateFile } from "../operations/operation-files.js";
-import { compatibilityEvidenceArtifactDigest, readCompatibilityEvidence, type CompatibilityEvidenceArtifact } from "./compatibility-evidence.js";
+import { COMPATIBILITY_EVIDENCE_MAX_AGE_MS, compatibilityEvidenceArtifactDigest, readCompatibilityEvidence, type CompatibilityEvidenceArtifact, type CompatibilityEvidenceEntry } from "./compatibility-evidence.js";
 import { compatibilityDigest, signCompatibilityPayload, verifyCompatibilityPayload, type CompatibilityHostIdentity } from "./compatibility-integrity.js";
 import { COMPATIBILITY_SCENE_VERSION } from "./compatibility-readiness.js";
-import { sceneSegments } from "./compatibility-scenes.js";
+import { COMPATIBILITY_STEER_SCENE_VERSION, sceneSegments } from "./compatibility-scenes.js";
 
 /** Capabilities an imported endorsement can carry (registry scene segments). */
-export type CompatibilityImportCapability = "turn" | "recovery" | "approval" | "interrupt" | "reconnect";
+export type CompatibilityImportCapability = "turn" | "recovery" | "approval" | "interrupt" | "reconnect" | "steer";
+export const COMPATIBILITY_AUTHORIZATION_TTL_MS = 60 * 60_000;
+
+function evidenceKey(entry: CompatibilityEvidenceEntry): string {
+  if (entry.kind === "approval") return `${entry.attemptIdHash}:${entry.nativeSessionIdHash}:${entry.nativeRequestIdHash}`;
+  const nativeId = entry.provider === "claude" ? entry.nativeResultIdHash : entry.nativeTurnIdHash;
+  return nativeId ? `${entry.nativeSessionIdHash}:${nativeId}` : entry.attemptIdHash;
+}
 
 export type CompatibilityRunAuthorization = {
   v: 2; kind: "compatibility-run-authorization"; domain: "destination-authorization";
@@ -26,14 +33,14 @@ export function authorizeCompatibilityRun(destination: HostIdentityFileV1, input
   sceneVersion?: string | undefined;
 }) {
   const sceneVersion = input.sceneVersion ?? COMPATIBILITY_SCENE_VERSION;
-  if (sceneSegments(sceneVersion) === undefined) throw new OperationsError("COMPATIBILITY_SCENE_VERSION_UNSUPPORTED");
+  if (sceneSegments(sceneVersion) === undefined || sceneVersion === COMPATIBILITY_STEER_SCENE_VERSION && input.provider !== "codex") throw new OperationsError("COMPATIBILITY_SCENE_VERSION_UNSUPPORTED");
   if (input.sourceHost.hostId === destination.hostId || input.sourceHost.fingerprint === destination.fingerprint || !["claude", "codex"].includes(input.provider) || !/^[a-f0-9]{64}$/.test(input.artifactDigest) || !/^[a-f0-9]{64}$/.test(input.runtimeDigest)
     || input.sourceHost.fingerprint !== "sha256:" + compatibilityDigest({ v: 1, hostPublicKey: input.sourceHost.hostPublicKey, signingPublicKey: input.sourceHost.signingPublicKey }) || !/^[a-zA-Z0-9-]{1,128}$/.test(input.runId) || !/^[a-f0-9]{64}$/.test(input.entryDigest)) throw new OperationsError("COMPATIBILITY_AUTHORIZATION_INVALID");
   const now = input.now ?? Date.now();
   const payload: CompatibilityRunAuthorization = { v: 2, kind: "compatibility-run-authorization", domain: "destination-authorization",
     provider: input.provider, artifactDigest: input.artifactDigest, runtimeDigest: input.runtimeDigest, nonce: randomBytes(24).toString("base64url"),
     runId: input.runId, sourceHost: input.sourceHost, entryDigest: input.entryDigest, sceneVersion,
-    issuedAt: new Date(now).toISOString(), expiresAt: new Date(now + 60 * 60_000).toISOString() };
+    issuedAt: new Date(now).toISOString(), expiresAt: new Date(now + COMPATIBILITY_AUTHORIZATION_TTL_MS).toISOString() };
   return signCompatibilityPayload(payload, destination);
 }
 export interface ImportCompatibilityRunOptions {
@@ -62,9 +69,13 @@ export async function importCompatibilityRun(options: ImportCompatibilityRunOpti
   const destination = publicHostIdentity(options.destination);
   if (!verifyCompatibilityPayload(options.authorization, destination)) throw new OperationsError("COMPATIBILITY_AUTHORIZATION_INVALID");
   const ticket = options.authorization as unknown as CompatibilityRunAuthorization;
-  if (!Number.isFinite(Date.parse(ticket.issuedAt)) || !Number.isFinite(Date.parse(ticket.expiresAt)) || ticket.v !== 2 || ticket.kind !== "compatibility-run-authorization" || ticket.domain !== "destination-authorization"
+  const issuedAt = Date.parse(ticket.issuedAt), ticketExpiry = Date.parse(ticket.expiresAt);
+  const segments = sceneSegments(ticket.sceneVersion);
+  if (!Number.isFinite(issuedAt) || !Number.isFinite(ticketExpiry) || ticket.v !== 2 || ticket.kind !== "compatibility-run-authorization" || ticket.domain !== "destination-authorization"
     || !ticket.sourceHost || ticket.sourceHost.hostId === destination.hostId || ticket.sourceHost.fingerprint === destination.fingerprint
-    || ticket.sceneVersion === undefined || sceneSegments(ticket.sceneVersion) === undefined || Date.parse(ticket.issuedAt) > now + 5_000 || Date.parse(ticket.expiresAt) <= now) throw new OperationsError("COMPATIBILITY_AUTHORIZATION_INVALID");
+    || !segments || ticket.sceneVersion === COMPATIBILITY_STEER_SCENE_VERSION && ticket.provider !== "codex"
+    || issuedAt > now + 5_000 || ticketExpiry <= now || ticketExpiry <= issuedAt
+    || ticketExpiry - issuedAt > COMPATIBILITY_AUTHORIZATION_TTL_MS) throw new OperationsError("COMPATIBILITY_AUTHORIZATION_INVALID");
   await assertPrivateDirectory(dirname(resolve(options.readinessPath)));
   const ready: unknown = JSON.parse((await readPrivateFile(options.readinessPath, 64 * 1024)).toString("utf8"));
   if (!verifyCompatibilityPayload(ready, ticket.sourceHost)) throw new OperationsError("COMPATIBILITY_SOURCE_UNTRUSTED");
@@ -95,19 +106,31 @@ export async function importCompatibilityRun(options: ImportCompatibilityRunOpti
     return accepted;
   });
   if (entries.length !== read.entries.length || entries.some((entry) => entry.result === "failed")) throw new OperationsError("COMPATIBILITY_SOURCE_MISMATCH");
-  const turns = new Set(entries.filter((entry) => entry.kind === "turn" && entry.capability === "turn" && entry.result === "passed").map((entry) => entry.nativeSessionIdHash + ":" + (entry.provider === "claude" ? entry.nativeResultIdHash : entry.nativeTurnIdHash)));
-  if (turns.size < 10) throw new OperationsError("COMPATIBILITY_SCENE_INCOMPLETE");
+  const passedRecords = entries.filter((entry) => entry.result === "passed" && entry.capability === entry.kind);
+  for (const steer of passedRecords.filter((entry) => entry.kind === "steer")) {
+    if (!passedRecords.some((entry) => entry.kind === "turn" && entry.attemptIdHash === steer.attemptIdHash
+      && entry.nativeSessionIdHash === steer.nativeSessionIdHash && entry.nativeTurnIdHash === steer.nativeTurnIdHash
+      && entry.launchRef === steer.launchRef && entry.provenance?.stopRecordDigest === steer.provenance?.stopRecordDigest)) {
+      throw new OperationsError("COMPATIBILITY_SCENE_INCOMPLETE");
+    }
+  }
+  for (const segment of segments) {
+    const observations = passedRecords.filter((entry) => entry.kind === segment.capability
+      && (segment.id !== "resume" || entry.evidenceCode === "NATIVE_RESUME_ADOPTED"));
+    if (new Set(observations.map(evidenceKey)).size < segment.repetitions) throw new OperationsError("COMPATIBILITY_SCENE_INCOMPLETE");
+  }
   // The destination endorsement must cover every capability the trusted set
   // carries: a run with verified native-history recovery inspections keeps
   // its recovery records importable, or the production manifest (which
   // requires a trusted recovery entry) could never exist after import.
-  const passedRecords = entries.filter((entry) => entry.result === "passed" && entry.capability === entry.kind);
   const capabilities = [...new Set(passedRecords.map((entry) => entry.kind))].sort() as CompatibilityImportCapability[];
   const payload = signCompatibilityPayload({ v: 2, kind: "compatibility-import", domain: "destination-endorsement",
     sourceHost: ticket.sourceHost, runId: ticket.runId, entryDigest: ticket.entryDigest, sceneVersion: ticket.sceneVersion,
     authorizationDigest: (options.authorization as { digest: string }).digest, readinessDigest: handshake.digest, artifactDigest,
     evidenceSetDigest: compatibilityDigest(entries.map((entry) => entry.digest).sort()), capabilities, recordDigests: passedRecords.map((entry) => entry.digest).sort(),
-    issuedAt: new Date(now).toISOString(), expiresAt: new Date(Math.min(now + 86_400_000, Date.parse(handshake.createdAt) + 86_400_000, Date.parse(ticket.expiresAt))).toISOString(),
+    // The ticket must be live at import. Imported evidence expires from the
+    // original run, so a late or repeated import cannot extend its lifetime.
+    issuedAt: new Date(now).toISOString(), expiresAt: new Date(Math.min(now, Date.parse(handshake.createdAt)) + COMPATIBILITY_EVIDENCE_MAX_AGE_MS).toISOString(),
   }, options.destination);
   if (options.evidenceLogPath) {
     const logPath = resolve(options.evidenceLogPath);

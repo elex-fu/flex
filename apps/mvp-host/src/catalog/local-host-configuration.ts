@@ -72,6 +72,10 @@ export function storedCatalogConfiguration(catalog: CatalogStore): LocalCatalogC
         executable: provider.executable,
         config: {
           ...(provider.config.model ? { model: provider.config.model } : {}),
+          ...(provider.config.effort ? { effort: provider.config.effort } : {}),
+          ...(provider.config.turnTimeoutMs !== undefined ? { turnTimeoutMs: provider.config.turnTimeoutMs } : {}),
+          ...(provider.config.maxTurns !== undefined ? { maxTurns: provider.config.maxTurns } : {}),
+          ...(provider.config.maxBudgetUsd !== undefined ? { maxBudgetUsd: provider.config.maxBudgetUsd } : {}),
           environment: { ...provider.config.environment },
           sandboxRequired: true,
         },

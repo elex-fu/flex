@@ -4,7 +4,7 @@ import { WORKTREE_CAPABILITY } from "@flyx/mvp-protocol";
 import { dirname, join } from "node:path";
 import { DeviceRegistry } from "./auth/device-registry.js";
 import { AccessCommandReceipts } from "./api/access-command-receipts.js";
-import { createHostAttentionBindings, type HostAttention } from "./attention/host-attention.js";
+import { createHostAttentionBindings, type HostAttention, type HostAttentionOptions } from "./attention/host-attention.js";
 import { createHostCatalogReadBindings, type HostCatalog, type HostCatalogOptions } from "./catalog/host-catalog.js";
 import { createCatalogLegacyHost } from "./catalog/catalog-legacy-host.js";
 import { createCatalogCheckpoints } from "./checkpoint/catalog-checkpoints.js";
@@ -44,17 +44,24 @@ import { createManagedRepositoryMetadata } from "./workspace/managed-repository-
 import { NativeHistoryReaderFactory } from "./provider/native-history-reader.js";
 import { createNativeHistoryManifestSource, type NativeHistorySceneBootstrap } from "./provider/native-history-manifest.js";
 import type { DispatchContext } from "./provider/types.js";
-import { GitService } from "./git/git-service.js";
+import { parsePorcelainV1Z } from "./git/porcelain-parser.js";
 import { NativeTerminalReceiptStore } from "./storage/native-receipt-store.js";
-import type { RecoveryTarget } from "./storage/recovery-store.js";
+import { checkoutStatusRuntimeId, ManagedCodexHistoryInspection } from "./provider/codex-history-inspection.js";
+import type { NativeHandle } from "./provider/native-history.js";
+import { digest, type RecoveryTarget, type RecoveryWorkspaceObservation } from "./storage/recovery-store.js";
 import type { CatalogRecoveryIdentity, ExistingCatalogRecoveryReader } from "./session/catalog-recovery.js";
 import { catalogRecoveryConfigurationFingerprint } from "./session/catalog-recovery.js";
 import { homedir } from "node:os";
+import { createRouterAutomation } from "./automation/service.js";
+import type { RouterConfig } from "./automation/config.js";
+import { HostTurnQueue } from "./session/host-turn-queue.js";
 
 export type HostApplicationOptions = Pick<HostCatalogOptions, "configuration" | "initialLegacySession"> & {
   store: SqliteStore;
   owner: HostOwnerHandle;
   identity: HostIdentityFileV1;
+  router?: RouterConfig;
+  attentionPush?: NonNullable<HostAttentionOptions["push"]>;
   server: Pick<HostServerOptions, "connectivity" | "pairingConfirmation" | "webRoot" | "host" | "port">;
   snapshotLane?: SnapshotCoordinator;
   /** Host-private compatibility evidence log (design §6.3); defaults to the Store directory. */
@@ -95,6 +102,7 @@ export async function createHostApplication(options: HostApplicationOptions) {
   let lifecycle: CatalogHostLifecycle | undefined;
   let server: HostServer | undefined;
   let attention: HostAttention | undefined;
+  let automation: ReturnType<typeof createRouterAutomation> | undefined;
   let interactions: ReturnType<typeof createCatalogInteractionBindings> | undefined;
   let recovery: ReturnType<typeof createCatalogRecoveryBindings> | undefined;
   let devices: DeviceRegistry | undefined;
@@ -191,7 +199,7 @@ export async function createHostApplication(options: HostApplicationOptions) {
     assertActive: () => { owner.assertActive(); store.assertWriterOwner(); },
     context: ({ operationId }) => ({ hostOwnerId: owner.ownerId, hostOwnerGeneration: owner.generation,
       runtimeId: "catalog-query", runtimeGeneration: 1, attemptId: operationId ?? randomUUID() }),
-    ...(runner ? { executor: runner.workspaceQueryPort() } : {}),
+    ...(runner ? { executor: runner.workspaceQueryPort(), gitExecutable: runner.policyFor("workspace_query").executable.path } : {}),
     trackOperation: (work) => {
       assertAdmission();
       void registry.track("producer", () => work).catch(() => {});
@@ -225,7 +233,16 @@ export async function createHostApplication(options: HostApplicationOptions) {
     },
   });
   try {
+    const turnQueue = new HostTurnQueue({ store,
+      admissionReady: () => applicationStarting && lifecycle?.readiness === "ready" && !nativeScenePolicy,
+      publish: (event) => catalog?.registry.publishCommittedEvents([event]),
+      promote: (item) => {
+        if (!catalog) throw new CatalogError("HOST_BOOTING");
+        return catalog.promoteQueuedTurn(item);
+      },
+    });
     const catalogOptions: HostCatalogOptions = { store, owner, configuration: options.configuration,
+      turnQueue,
       ...(options.initialLegacySession ? { initialLegacySession: options.initialLegacySession } : {}),
       privateDirectories, hostViews: views, readOnlyGit: query.readOnlyGit,
       // The explicit activation load shares the one observation with future
@@ -251,6 +268,10 @@ export async function createHostApplication(options: HostApplicationOptions) {
       },
       assertNativeReady,
       nativeScenePolicy: () => nativeScenePolicy,
+      beforeStartTurn: async (subjectId, sessionId) => {
+        await automation?.authorizeStart(subjectId, sessionId);
+        return automation?.worker.actorId === subjectId;
+      },
       readViewInteractions: (sessionId, after) => {
         if (!interactions) throw new CatalogError("HOST_BOOTING");
         return interactions.readViewInteractions(sessionId, after);
@@ -261,6 +282,10 @@ export async function createHostApplication(options: HostApplicationOptions) {
         const extra = options.execution?.runtimeOptions?.(context, services);
         const compatibilityRecorder = options.execution?.compatibilityRecorder?.();
         return { ...extra, ...hooks, recovery: recovery.runtimeRecoveryOptions(context),
+          executionHooks: { ...extra?.executionHooks, beforeClaim: async (intent, lease) => {
+            if (automation?.worker.actorId === intent.authSubjectId) automation.worker.stageContext(intent, lease);
+            await extra?.executionHooks?.beforeClaim?.(intent, lease);
+          } },
           checkpoints: checkpointBindings.checkpoints.executionBinding,
           executionPermits,
           ...(nativeScenePolicy ? { nativeScenePolicy } : {}),
@@ -306,6 +331,8 @@ export async function createHostApplication(options: HostApplicationOptions) {
     catalog = runningCatalog;
     lifecycle = new CatalogHostLifecycle({ store, owner, catalog: runningCatalog, operations: registry,
       services: [{ stopProducers: async () => { worktreeBindings?.stopAdmission(); }, drain: async () => true, seal: () => repositoryMetadata.seal() },
+        { stopProducers: async () => { turnQueue.stopAdmission(); },
+          drain: (deadline) => turnQueue.drain(Math.max(0, deadline - Date.now())), seal: () => turnQueue.seal() },
         ...(runner ? [runner.shutdownService] : []), { ...query.shutdownService, seal: () => query.seal() },
         { drain: (deadline) => executionPermits.drain(Math.max(0, deadline - Date.now())), seal: () => executionPermits.seal() }],
       afterTransportsClosed: () => { devices?.close(); views.close(); },
@@ -353,13 +380,25 @@ export async function createHostApplication(options: HostApplicationOptions) {
     interactions = createCatalogInteractionBindings({ catalog: runningCatalog, assertAdmission });
     const runningInteractions = interactions;
     const nativeReceipts = new NativeTerminalReceiptStore(store.db);
+    const resolveHistoryBinding = (handle: NativeHandle, checkoutRoot: string) => {
+      owner.assertActive();
+      const target = runningCatalog.registry.resolve(handle.sessionId);
+      if (target.workspace.worktreeRoot !== checkoutRoot || target.workspace.canonicalRoot !== handle.workspacePath
+        || target.providerInstance.provider !== handle.provider || target.providerInstance.providerInstanceId !== handle.providerInstanceId
+        || catalogRecoveryConfigurationFingerprint(target) !== handle.configurationFingerprint) throw new CatalogError("NATIVE_HISTORY_BINDING_CHANGED");
+      return target.providerInstance;
+    };
+    const codexInspection = new ManagedCodexHistoryInspection({ store, owner, privateRoots: privateDirectories,
+      resolve: (handle, checkoutRoot) => {
+        assertAdmission();
+        const provider = resolveHistoryBinding(handle, checkoutRoot);
+        return { executable: provider.executable, environment: provider.config.environment };
+      } });
+    lifecycle.registerService(codexInspection.shutdownService);
     const nativeHistoryReaderFactory = options.execution?.recovery?.nativeHistoryReaderFactory ?? new NativeHistoryReaderFactory({
-      assertBinding: (handle, checkoutRoot) => {
-        owner.assertActive();
-        const target = runningCatalog.registry.resolve(handle.sessionId);
-        if (target.workspace.worktreeRoot !== checkoutRoot || target.providerInstance.providerInstanceId !== handle.providerInstanceId)
-          throw new CatalogError("NATIVE_HISTORY_BINDING_CHANGED");
-      },
+      assertBinding: (handle, checkoutRoot) => { resolveHistoryBinding(handle, checkoutRoot); },
+      openInspectionHelper: codexInspection.open, verifyInspectionHelper: codexInspection.verifyHelper, verifyInspectionEvidence: codexInspection.verifyEvidence,
+      timeoutMs: 30_000,
       // A versioned installed read contract is required before any Native read.
       // The manifest exists only when the signed compatibility artifact that
       // verified the turn baseline also verified a read-only recovery
@@ -372,14 +411,15 @@ export async function createHostApplication(options: HostApplicationOptions) {
         if (handle.provider !== "claude") return undefined;
         owner.assertActive();
         const receipt = nativeReceipts.find(handle.sessionId, handle.turnId, handle.attemptId);
-        if (!receipt || receipt.provider !== "claude" || receipt.nativeSessionId !== handle.nativeSessionId) return undefined;
+        if (!receipt?.claudeResult || receipt.provider !== "claude" || receipt.nativeSessionId !== handle.nativeSessionId
+          || !/^[0-9a-f-]{36}$/i.test(receipt.nativeSessionId)) return undefined;
         const configRoot = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
-        const transcriptPath = join(configRoot, "projects", handle.workspacePath.split("/").join("-"), `${receipt.nativeSessionId}.jsonl`);
+        const transcriptPath = join(configRoot, "projects", handle.workspacePath.replace(/[^A-Za-z0-9-]/g, "-"), `${receipt.nativeSessionId}.jsonl`);
         return Object.freeze({
           path: transcriptPath, format: "claude-sdk-result-v1" as const, runtimeVersion: handle.verifiedVersion,
           sessionId: handle.sessionId, providerInstanceId: handle.providerInstanceId, configurationFingerprint: handle.configurationFingerprint,
           anchor: {
-            contextDigest: receipt.contextDigest, resultUuid: receipt.resultUuid, resultDigest: receipt.resultDigest,
+            contextDigest: receipt.contextDigest, resultUuid: receipt.resultUuid, resultDigest: receipt.resultDigest, claudeResult: receipt.claudeResult,
             ...(receipt.interruptAcknowledged ? { interruptAcknowledged: true as const } : {}),
           },
         });
@@ -406,15 +446,23 @@ export async function createHostApplication(options: HostApplicationOptions) {
       } }),
       // Production workspace inspection reads the original checkout through
       // the managed git runner; any refusal keeps the state unknown.
-      ...(options.execution?.recovery?.inspectWorkspace ? {} : { inspectWorkspace: async (target: RecoveryTarget): Promise<"clear" | "held" | "unknown"> => {
-        if (!runner) return "unknown";
+      ...(options.execution?.recovery?.inspectWorkspace ? {} : { inspectWorkspace: async (target: RecoveryTarget): Promise<RecoveryWorkspaceObservation> => {
+        if (!runner || !target.nativeHandle || options.execution?.recovery?.nativeHistoryReaderFactory) return "unknown";
         try {
-          owner.assertActive();
-          const resolved = runningCatalog.registry.resolve(target.session.id);
-          const checkoutRoot = resolved.workspace.worktreeRoot ?? resolved.workspace.canonicalRoot;
-          const status = await new GitService(checkoutRoot, { runner: runner.gitServiceRunner() }).status();
-          if (!status.available) return "unknown";
-          return status.dirty ? "held" : "clear";
+          assertAdmission();
+          const handle = target.nativeHandle;
+          const checkoutRoot = runningCatalog.registry.resolve(target.session.id).workspace.worktreeRoot;
+          resolveHistoryBinding(handle, checkoutRoot);
+          const originalContextDigest = digest(handle.context), attemptId = randomUUID();
+          const context: DispatchContext = { hostOwnerId: owner.ownerId, hostOwnerGeneration: owner.generation, runtimeId: checkoutStatusRuntimeId(handle),
+            runtimeGeneration: 1, sessionId: handle.sessionId, flyxTurnId: handle.turnId, attemptId };
+          const status = await gitContext.run(context, () => runner.run({ purpose: "session_diff", cwd: checkoutRoot,
+            args: ["status", "--porcelain=v1", "--branch", "--untracked-files=all", "-z"], maxOutputBytes: 512 * 1024, timeoutMs: 10_000,
+            bindingDigest: originalContextDigest, operationId: attemptId }));
+          const proof = codexInspection.checkoutProof(handle, status.processId, status.launchDigest);
+          if (!proof) return "unknown";
+          const state = status.exitCode !== 0 ? "unknown" : parsePorcelainV1Z(Buffer.from(status.stdout).toString("utf8"), 200).dirty ? "held" : "clear";
+          return { state, inspectionExecution: { version: 1, state: "stopped", originalContextDigest, helpers: [proof] } };
         } catch { return "unknown"; }
       } }),
       nativeHistoryReaderFactory,
@@ -427,6 +475,7 @@ export async function createHostApplication(options: HostApplicationOptions) {
       assertActorSession: (deviceId, sessionId) => runningCatalog.assertActorSession(deviceId, sessionId, "session:read"),
       assertDeliveryReady: assertBusinessReady,
       trackDelivery: (work) => lifecycle!.trackOperation("producer", work),
+      ...(options.attentionPush ? { push: options.attentionPush } : {}),
     });
     // Keep both projections through final unknown commits. Session close never
     // disposes the shared Views or this global Interaction anchor.
@@ -454,6 +503,11 @@ export async function createHostApplication(options: HostApplicationOptions) {
       registerTransportShutdown: (close) => runningLifecycle.registerTransportShutdown(close),
     });
     const runningDevices = devices;
+    if (options.router) {
+      automation = createRouterAutomation({ config: options.router, catalog: runningCatalog, devices: runningDevices, assertReady: assertBusinessReady,
+        assertBindingReady: (binding) => activation!.assertReadyForWrite(binding) });
+      lifecycle.registerService(automation.shutdownService);
+    }
     const readinessLoad = activationLoad;
     if (!readinessLoad) throw new CatalogError("ACTIVATION_SCHEMA_UNAVAILABLE");
     const executionReadiness = {
@@ -469,7 +523,7 @@ export async function createHostApplication(options: HostApplicationOptions) {
       interactionCapabilities: runningInteractions.interactionCapabilities,
       recoveryForSession: recovery.recoveryForSession, recoveryCapabilities: recovery.recoveryCapabilities,
       ...(attention ? { attention } : {}),
-      domainPorts: [checkpointBindings.port, { methodScopes: WORKTREE_RPC_SCOPES, ready: () => store.db.open,
+      domainPorts: [...(automation ? [automation.port] : []), checkpointBindings.port, { methodScopes: WORKTREE_RPC_SCOPES, ready: () => store.db.open,
         capabilities: () => worktreeBindings?.worktrees.ready() ? [WORKTREE_CAPABILITY] : [],
         dispatch: async (frame, context) => {
           if (!Object.hasOwn(WORKTREE_RPC_SCOPES, frame.method)) return { handled: false };
@@ -519,13 +573,21 @@ export async function createHostApplication(options: HostApplicationOptions) {
       catalog: runningCatalog, lifecycle: runningLifecycle, server: runningServer, devices: runningDevices,
       interactions: runningInteractions, recovery, attention, operations, checkpoints: checkpointBindings.checkpoints, activation,
       worktrees: worktreeBindings?.worktrees,
+      automation,
       start: () => started ??= (async () => {
         // This opens metadata/control admission. Original producer readiness
         // remains a separate current proof, so explicit recovery can release it.
         runningLifecycle.markReady();
+        if (worktreeBindings && !owner.retainedReason && !store.db.prepare("SELECT 1 FROM host_state WHERE key='restore_readiness'").get()) {
+          operations.assertWriteReady();
+          worktreeBindings.worktrees.settleInterruptedCreates();
+        }
         worktreeBindings?.start();
         applicationStarting = true; startAttentionIfReady();
-        return runningServer.start();
+        const address = await runningServer.start();
+        turnQueue.start();
+        automation?.worker.start();
+        return address;
       })(),
       stop: () => runningServer.stop(),
       queryReadiness: () => query.prepare(),

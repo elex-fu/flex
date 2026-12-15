@@ -1,5 +1,9 @@
 export type HostReadiness = "booting" | "read_only" | "ready" | "draining" | "stopped" | "recovery_required";
 
+/** Keep time for ingestion, transport and Store drain after a verified producer stop. */
+export const PRODUCER_STOP_DEADLINE_MS = 30_000;
+export const HOST_SHUTDOWN_DEADLINE_MS = PRODUCER_STOP_DEADLINE_MS + 10_000;
+
 export type ShutdownResult = { stopped: boolean; recoveryRequired: boolean };
 export type HostLifecycleHooks = {
   stopAdmission(): void;
@@ -21,7 +25,7 @@ export type HostLifecycleHooks = {
 export class HostLifecycle {
   private state: HostReadiness = "booting";
   private shutdownPromise: Promise<ShutdownResult> | undefined;
-  constructor(private readonly hooks: HostLifecycleHooks, private readonly deadlineMs = 5_000) {}
+  constructor(private readonly hooks: HostLifecycleHooks, private readonly deadlineMs = HOST_SHUTDOWN_DEADLINE_MS) {}
   get readiness(): HostReadiness { return this.state; }
   markReady(writable: boolean): void {
     if (this.shutdownPromise) throw new Error("HOST_DRAINING");

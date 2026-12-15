@@ -34,11 +34,22 @@ export type SessionRegistryOptions<R extends SessionRuntime> = {
 type Entry<R> = {runtime?:R;runtimeId?:string;loading?:Promise<R>;closing?:Promise<RuntimeCloseReport>;unsubscribe?:()=>void;cancelLoad:boolean};
 const stopped:RuntimeCloseReport={closed:true,producerStopped:true,clean:true,state:"stopped",stopped:true,recoveryRequired:false};
 const unknownClose=():RuntimeCloseReport=>({closed:false,producerStopped:false,clean:false,state:"recovery_required",stopped:false,recoveryRequired:true});
+const DIRECTORY_MEMBERSHIP_CHANGES = new Set(["session.created", "session.archived", "session.unarchived", "session.child.created"]);
+const DIRECTORY_CHANGES = new Set([
+  ...DIRECTORY_MEMBERSHIP_CHANGES, "session.renamed", "session.turn_queue.changed",
+  "session.runtime.closing", "session.runtime.closed", "session.runtime.close_unknown",
+  "session.recovery.required", "session.recovery.blocked", "session.recovery.residency.reconciled", "turn.recovery.reconciled", "turn.recovery.acknowledged",
+  "host.shutdown.unknown", "host.event_persist_failed", "execution.control.unknown",
+  "turn.requested", "turn.started", "turn.completed", "turn.failed", "turn.cancelled", "turn.reconciled", "turn.receipt.reconciled", "turn.interrupt.requested",
+  "interaction.requested", "interaction.response.accepted", "interaction.delivery", "interaction.expired", "interaction.superseded",
+  "approval.requested", "approval.response.accepted", "approval.delivery.recorded", "approval.resolved", "approval.superseded",
+]);
 
 /** Persistent Session routing; history queries never call runtimeFactory. */
 export class SessionRegistry<R extends SessionRuntime=SessionRuntime> {
   private readonly entries=new Map<string,Entry<R>>();
   private readonly listeners=new Map<string,Set<(event:SessionEvent)=>void>>();
+  private readonly directoryListeners = new Set<(sessionId: string, membershipChanged: boolean) => void>();
   private shuttingDown=false;
   private runtimeCompletionsSealed=false;
   private publicationsSealed=false;
@@ -125,9 +136,15 @@ export class SessionRegistry<R extends SessionRuntime=SessionRuntime> {
     this.resolve(sessionId);let listeners=this.listeners.get(sessionId);if(!listeners){listeners=new Set();this.listeners.set(sessionId,listeners);}listeners.add(listener);
     return ()=>{listeners.delete(listener);if(!listeners.size)this.listeners.delete(sessionId);};
   }
+  subscribeDirectory(listener: (sessionId: string, membershipChanged: boolean) => void): () => void {
+    this.assertStoreReadable();
+    this.directoryListeners.add(listener);
+    return () => { this.directoryListeners.delete(listener); };
+  }
   /** Call only after the shared Engine commit, never from a transaction hook. */
   publishCommittedEvents(events:readonly SessionEvent[]):void {
     if(this.publicationsSealed)return;
+    let changedSessions: Map<string, boolean> | undefined;
     for(const event of events) {
       if(this.publicationsSealed)return;
       for(const listener of this.listeners.get(event.sessionId)??[]) {
@@ -136,7 +153,22 @@ export class SessionRegistry<R extends SessionRuntime=SessionRuntime> {
       }
       if(this.publicationsSealed)return;
       try{this.options.publish?.(event);}catch{/* Facts are already durable. */}
+      if (this.directoryListeners.size && DIRECTORY_CHANGES.has(event.type)) {
+        changedSessions ??= new Map();
+        changedSessions.set(event.sessionId, changedSessions.get(event.sessionId) === true || DIRECTORY_MEMBERSHIP_CHANGES.has(event.type));
+      }
     }
+    for (const [sessionId, membershipChanged] of changedSessions ?? []) this.publishDirectoryChange(sessionId, membershipChanged);
+  }
+  private publishDirectoryChange(sessionId: string, membershipChanged = false): void {
+    if (this.publicationsSealed || this.store.db.inTransaction) return;
+    for (const listener of this.directoryListeners) {
+      try { listener(sessionId, membershipChanged); } catch { /* The next directory read repairs a missed hint. */ }
+    }
+  }
+  private updateResidency(sessionId: string, residency: CatalogSession["residency"]): void {
+    this.catalog.setResidency(sessionId, residency);
+    this.publishDirectoryChange(sessionId);
   }
   /** Stop late load/close settlement while admitted Recovery can still read/publish. */
   sealRuntimeCompletions():void {
@@ -149,6 +181,7 @@ export class SessionRegistry<R extends SessionRuntime=SessionRuntime> {
     this.sealRuntimeCompletions();
     this.publicationsSealed=true;
     this.listeners.clear();
+    this.directoryListeners.clear();
     const errors:unknown[]=[];
     for(const entry of this.entries.values()) {
       try{entry.unsubscribe?.();}catch(error){errors.push(error);}
@@ -205,7 +238,7 @@ export class SessionRegistry<R extends SessionRuntime=SessionRuntime> {
     try {
       this.catalog.assertIdle(sessionId);
       if(resolved.session.residency!=="unloaded")throw new CatalogError("RECOVERY_BLOCKED","An earlier resident runtime must be reconciled before loading",true);
-      this.catalog.setResidency(sessionId,"loading");
+      this.updateResidency(sessionId,"loading");
     }catch(error){return Promise.reject(error);}
     entry.cancelLoad=false;
     const captured=entry;
@@ -220,7 +253,7 @@ export class SessionRegistry<R extends SessionRuntime=SessionRuntime> {
       if(captured.cancelLoad||this.shuttingDown)throw new CatalogError("RUNTIME_CLOSING",undefined,true);
       const current=this.executionTarget(sessionId,authorization);
       if(current.session.workspaceId!==resolved.session.workspaceId||current.session.providerInstanceId!==resolved.session.providerInstanceId)throw new CatalogError("SESSION_BINDING_CHANGED");
-      this.catalog.setResidency(sessionId,"loaded");
+      this.updateResidency(sessionId,"loaded");
       const unsubscribe=runtime.subscribe?.((event)=>{if(!this.runtimeCompletionsSealed&&event.sessionId===sessionId)this.publishCommittedEvents([event]);});
       if(unsubscribe)captured.unsubscribe=unsubscribe;
       return runtime;
@@ -229,10 +262,10 @@ export class SessionRegistry<R extends SessionRuntime=SessionRuntime> {
         this.sealRuntime(captured.runtime);
         const report=await this.stop(captured.runtime).catch(()=>({closed:false,producerStopped:false,clean:false,state:"recovery_required" as const}));
         if(!this.runtimeCompletionsSealed) {
-          if(report.clean){captured.unsubscribe?.();delete captured.unsubscribe;delete captured.runtime;delete captured.runtimeId;this.catalog.setResidency(sessionId,"unloaded");}
-          else this.catalog.setResidency(sessionId,"blocked");
+          if(report.clean){captured.unsubscribe?.();delete captured.unsubscribe;delete captured.runtime;delete captured.runtimeId;this.updateResidency(sessionId,"unloaded");}
+          else this.updateResidency(sessionId,"blocked");
         }
-      } else if(!captured.closing&&!this.runtimeCompletionsSealed) this.catalog.setResidency(sessionId,this.options.owner.retainedReason||this.catalog.requireSession(sessionId).residency==="blocked"?"blocked":"unloaded");
+      } else if(!captured.closing&&!this.runtimeCompletionsSealed) this.updateResidency(sessionId,this.options.owner.retainedReason||this.catalog.requireSession(sessionId).residency==="blocked"?"blocked":"unloaded");
       throw error;
     }).finally(()=>{if(captured.loading===loading)delete captured.loading;});
     captured.loading=loading;
@@ -248,7 +281,7 @@ export class SessionRegistry<R extends SessionRuntime=SessionRuntime> {
     if(entry.closing)return entry.closing;
     const hadLoading=Boolean(entry.loading);
     entry.cancelLoad=true;
-    this.catalog.setResidency(sessionId,"closing");
+    this.updateResidency(sessionId,"closing");
     const captured=entry;
     const closing=Promise.resolve().then(async()=>{
       if(captured.loading)await captured.loading.catch(()=>undefined);
@@ -258,10 +291,10 @@ export class SessionRegistry<R extends SessionRuntime=SessionRuntime> {
       if(this.runtimeCompletionsSealed)return unknownClose();
       const base=this.store.getSession(sessionId) as {recoveryState?:string}|undefined;
       const clean=report.clean&&report.producerStopped&&!this.store.getActiveTurn(sessionId)&&base?.recoveryState!=="blocked";
-      if(clean){captured.unsubscribe?.();delete captured.unsubscribe;delete captured.runtime;delete captured.runtimeId;this.catalog.setResidency(sessionId,"unloaded");return report;}
-      this.catalog.setResidency(sessionId,"blocked");
+      if(clean){captured.unsubscribe?.();delete captured.unsubscribe;delete captured.runtime;delete captured.runtimeId;this.updateResidency(sessionId,"unloaded");return report;}
+      this.updateResidency(sessionId,"blocked");
       return {...report,clean:false,state:"recovery_required" as const,recoveryRequired:true};
-    }).catch((error:unknown)=>{if(this.runtimeCompletionsSealed)return unknownClose();this.catalog.setResidency(sessionId,"blocked");throw error;}).finally(()=>{if(captured.closing===closing)delete captured.closing;});
+    }).catch((error:unknown)=>{if(this.runtimeCompletionsSealed)return unknownClose();this.updateResidency(sessionId,"blocked");throw error;}).finally(()=>{if(captured.closing===closing)delete captured.closing;});
     captured.closing=closing;
     return closing;
   }

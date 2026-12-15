@@ -57,8 +57,9 @@ function fixture(provider: NativeRevertProvider = "codex") {
     async execute(mutation) {
       calls.push(structuredClone(mutation));
       if (mutation.command.method === "thread/revert") {
+        const { beforeTurnId } = mutation.command;
         const history = histories.get(original.nativeSessionId)!;
-        history.entries = history.entries.slice(0, history.entries.findIndex((entry) => entry.id === mutation.command.beforeTurnId));
+        history.entries = history.entries.slice(0, history.entries.findIndex((entry) => entry.id === beforeTurnId));
         receipt = reply(mutation);
       } else {
         const next = { ...original, nativeSessionId: "native-new" };

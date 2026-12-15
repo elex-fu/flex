@@ -2,11 +2,12 @@ import { realpathSync } from "node:fs";
 import type Database from "better-sqlite3";
 import { z } from "zod";
 import {
-  CHECKPOINT_DIFF_CAPABILITY, CHECKPOINT_REVERT_CAPABILITY,
+  CHECKPOINT_DIFF_CAPABILITY, CHECKPOINT_REVERT_CAPABILITY, CHECKPOINT_REVERT_PROGRESS_CAPABILITY,
   CheckpointGetDiffSchema, CheckpointGetTurnDiffSchema, CheckpointGetSessionDiffSchema,
   CheckpointGetFileSchema, CheckpointDiffPageSchema, CheckpointDiffFileSchema,
   CheckpointPreviewRevertSchema, CheckpointGetPreviewSchema, CheckpointPreviewPageSchema,
   CheckpointExecuteRevertSchema, CheckpointWorkspaceRestoreSchema, CheckpointRevertOperationQuerySchema,
+  CheckpointRevertProgressQuerySchema, CheckpointRevertProgressResponseSchema,
   CheckpointInspectRevertSchema, CheckpointResumeVerifiedSchema, CheckpointRollbackToSafetySchema,
   CheckpointRevertOperationSchema, CheckpointRevertEvidenceSchema,
 } from "@flyx/mvp-protocol";
@@ -50,6 +51,8 @@ export type HostRevertPorts = Pick<RevertServiceOptions,
   acquire(input: Parameters<RevertServiceOptions["acquire"]>[0]): Promise<{ lease: WorkspaceLease; succession?: LeaseSuccession }>;
   /** Reload actual versioned evidence. Absence of this port never enables native rewind. */
   verifiedNativeCapabilities?(sessionId: string): Promise<readonly VerifiedRewindCapability[]>;
+  /** Transport negotiation happens before the selected Session has a native handle. */
+  canOfferNativeRevert?(): boolean;
 };
 export type HostCheckpointGitBinding = Readonly<{
   hostOwnerId: string; hostOwnerGeneration: number; workspaceId: string;
@@ -76,6 +79,8 @@ export type HostCheckpointsOptions = {
   captureStateFor(intent: ExecutionIntentRow, dispatch: DispatchContext, lease: WorkspaceLease): Omit<CheckpointRuntimeState, "lease">;
   previewAborted?(sessionId: string, actorId: string): void;
   previewCreated?(sessionId: string, actorId: string, expiresAt: string): void;
+  /** Catalog runtimes don't start a legacy polling worker. Wake only after commit. */
+  wakeRevertWorker?(sessionId: string): void;
   captureNativeAnchor?: CheckpointServiceOptions["captureNativeAnchor"];
   revert?: HostRevertPorts;
   restoreOptions?: Omit<ControlledRestoreOptions, "fault">;
@@ -98,11 +103,13 @@ export type HostCheckpointSupport = {
   workspaceRestore: boolean; nativeRewind: boolean;
   unsupportedReason?: "CONTROLLED_RESTORE_UNAVAILABLE" | "REVERT_UNAVAILABLE" | "PROVIDER_REWIND_UNSUPPORTED";
 };
+const REVERT_WRITES = new Set(["checkpoint.executeRevert", "checkpoint.workspaceRestore", "checkpoint.resumeVerified", "checkpoint.rollbackToSafety"]);
 const SCOPES = Object.freeze({
   "checkpoint.getDiff": "session:read", "checkpoint.getTurnDiff": "session:read", "checkpoint.getSessionDiff": "session:read",
   "checkpoint.getFile": "session:read", "checkpoint.previewRevert": "session:read", "checkpoint.getPreview": "session:read",
   "checkpoint.executeRevert": "session:write", "checkpoint.workspaceRestore": "session:write",
   "checkpoint.getRevertOperation": "session:read", "checkpoint.inspectRevert": "session:write",
+  "checkpoint.getRevertProgress": "session:read",
   "checkpoint.resumeVerified": "session:write", "checkpoint.rollbackToSafety": "session:write",
 } as const);
 export const CHECKPOINT_RPC_SCOPES = SCOPES;
@@ -191,7 +198,7 @@ export class HostCheckpoints {
     this.revert = ports ? new RevertService({ engine: new CommandEngine(options.store, { publish: (event) => options.registry.publishCommittedEvents([event]) }), checkpoints: this.checkpoints, previews: this.previews, restore: this.restore,
       ...ports, resolveContext: (id, actor) => this.resolveContext(id, actor),
       ...(ports.native ? { native: guardedNative(ports.native) } : {}),
-      ...(ports.nativeFactory ? { nativeFactory: (journal) => guardedNative(ports.nativeFactory!(journal)) } : {}),
+      ...(ports.nativeFactory ? { nativeFactory: (journal, authority) => guardedNative(ports.nativeFactory!(journal, authority)) } : {}),
       dispatchContextFor: (context, operationId, attemptId) => {
         const dispatch = sync(ports.dispatchContextFor(context, operationId, attemptId));
         if (dispatch.hostOwnerId !== options.owner.ownerId || dispatch.hostOwnerGeneration !== options.owner.generation || dispatch.sessionId !== context.sessionId || dispatch.flyxTurnId !== operationId || dispatch.runtimeGeneration !== context.runtimeGeneration || dispatch.attemptId !== attemptId || !dispatch.runtimeId) throw new CheckpointError("CHECKPOINT_CONTEXT_INVALID", "Generic intent requires the actual original Host binding");
@@ -228,6 +235,13 @@ export class HostCheckpoints {
     this.assertOpen(); if (!this.revert || this.registeredWorkers.has(worker)) return;
     worker.registerOperation(REVERT_INTENT_KIND, (intent) => this.revert!.handleIntent(intent));
     this.registeredWorkers.add(worker);
+  }
+  transportCapabilities(): readonly string[] {
+    this.assertOpen();
+    const ports = this.options.revert;
+    return [CHECKPOINT_DIFF_CAPABILITY, ...(this.revert ? [CHECKPOINT_REVERT_PROGRESS_CAPABILITY] : []),
+      ...(this.helperAvailable && (ports?.native || ports?.nativeFactory) && ports.canOfferNativeRevert?.() === true
+      ? [CHECKPOINT_REVERT_CAPABILITY] : [])];
   }
   /** Only versioned current evidence can advertise full native rewind. No runtime is loaded by this check. */
   async capabilitiesForSession(sessionId: string, actorId: string): Promise<HostCheckpointSupport> {
@@ -365,8 +379,9 @@ export class HostCheckpoints {
     try {
       this.assertOpen(); context.assertAuthorized(frame.method);
       if (context.protocolVersion !== 2) throw new CheckpointRpcError("PROTOCOL_V2_REQUIRED");
-      if (!context.capabilities?.has(CHECKPOINT_DIFF_CAPABILITY)) throw new CheckpointRpcError("CAPABILITY_REQUIRED");
       const method = frame.method as keyof typeof SCOPES;
+      const capability = method === "checkpoint.getRevertProgress" ? CHECKPOINT_REVERT_PROGRESS_CAPABILITY : CHECKPOINT_DIFF_CAPABILITY;
+      if (!context.capabilities?.has(capability)) throw new CheckpointRpcError("CAPABILITY_REQUIRED");
       const scope = SCOPES[method];
       const parse = <T extends { sessionId: string }>(schema: z.ZodType<T>): T => {
         const input = schema.parse(frame.payload); sync(context.assertSessionScope(input.sessionId, scope)); this.authorize(input.sessionId, context.subjectId, scope); this.resource(input.sessionId); return input;
@@ -394,12 +409,22 @@ export class HostCheckpoints {
         }
         case "checkpoint.workspaceRestore": { const input = parse(CheckpointWorkspaceRestoreSchema); sessionId = input.sessionId; command(input); payload = CheckpointRevertOperationSchema.parse(await this.requireRevert().accept({ ...input, actorId: context.subjectId, mode: "workspaceRestore" })); break; }
         case "checkpoint.getRevertOperation": { const input = parse(CheckpointRevertOperationQuerySchema); sessionId = input.sessionId; if (!this.revert) throw new CheckpointRpcError("REVERT_UNAVAILABLE"); payload = CheckpointRevertOperationSchema.parse(this.revert.getOperation({ ...input, actorId: context.subjectId })); break; }
+        case "checkpoint.getRevertProgress": {
+          const input = parse(CheckpointRevertProgressQuerySchema); sessionId = input.sessionId;
+          if (!this.revert) throw new CheckpointRpcError("REVERT_UNAVAILABLE");
+          payload = CheckpointRevertProgressResponseSchema.parse({ sessionId, operation: this.revert.getProgress(sessionId, input.operationId) });
+          break;
+        }
         case "checkpoint.inspectRevert": { const input = parse(CheckpointInspectRevertSchema); sessionId = input.sessionId; payload = CheckpointRevertEvidenceSchema.parse(await this.requireRevert().inspectRecovery({ ...input, actorId: context.subjectId })); break; }
         case "checkpoint.resumeVerified": { const input = parse(CheckpointResumeVerifiedSchema); sessionId = input.sessionId; command(input); payload = CheckpointRevertOperationSchema.parse(await this.requireRevert().resumeVerified({ ...input, actorId: context.subjectId })); break; }
         case "checkpoint.rollbackToSafety": { const input = parse(CheckpointRollbackToSafetySchema); sessionId = input.sessionId; command(input); payload = CheckpointRevertOperationSchema.parse(await this.requireRevert().rollbackToSafety({ ...input, actorId: context.subjectId })); break; }
       }
       this.assertOpen(); sync(context.assertSessionScope(sessionId, scope)); this.authorize(sessionId, context.subjectId, scope); this.assertPublicPaths(payload);
       (context.frameBudget ?? new FrameBudget()).assert(context.responseEnvelope?.(payload) ?? { type: "response", id: frame.id, ok: true, payload, transportGeneration: Number.MAX_SAFE_INTEGER });
+      if (REVERT_WRITES.has(method) && CheckpointRevertOperationSchema.parse(payload).status === "queued") {
+        // The receipt already committed; a closing Worker cannot turn it into a rejected request.
+        try { this.options.wakeRevertWorker?.(sessionId); } catch { /* Keep the original durable intent. */ }
+      }
       return { handled: true, payload };
     } catch (error) { throw new CheckpointRpcError(errorCode(error)); }
   }

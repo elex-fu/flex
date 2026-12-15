@@ -31,12 +31,34 @@ export const CreateSessionV2Schema = z.strictObject({
 export const RenameSessionV2Schema = z.strictObject({ sessionId: CatalogId, expectedRevision: z.number().int().nonnegative(), title: z.string().max(256) });
 export const ChangeSessionStatusV2Schema = z.strictObject({ sessionId: CatalogId, expectedRevision: z.number().int().nonnegative() });
 export const StartTurnV2Schema = z.strictObject({ sessionId: CatalogId, expectedRevision: z.number().int().nonnegative().optional(), prompt: z.string().min(1).max(16 * 1024),clientMessageId:CatalogId.optional() });
-export const InterruptTurnV2Schema = z.strictObject({ sessionId: CatalogId, expectedRevision: z.number().int().nonnegative().optional() });
+export const InterruptTurnV2Schema = SessionTargetV2Schema.extend({
+  turnId: CatalogId.optional(),
+  expectedRevision: z.number().int().nonnegative().optional(),
+});
+export const SteerTurnV2Schema = SessionTargetV2Schema.extend({
+  turnId: CatalogId,
+  prompt: z.string().min(1).max(16 * 1024).refine((value) => value.trim().length > 0),
+  clientMessageId: CatalogId.optional(),
+});
+export type SteerTurnV2 = z.infer<typeof SteerTurnV2Schema>;
 export const RespondApprovalV2Schema = z.strictObject({ sessionId: CatalogId, approvalId: CatalogId, action: z.enum(["allow_once", "deny"]) });
 export const ListSessionsV2Schema = z.strictObject({ workspaceId: CatalogId.optional(), includeArchived: z.boolean().default(false), limit: z.number().int().min(1).max(200).default(100), afterSessionId: CatalogId.optional() });
 export const ListSessionsV2ResponseSchema = z.strictObject({sessions:z.array(SessionSummaryV2Schema).max(200),nextSessionId:CatalogId.optional()});
 export type ListSessionsV2Response = z.infer<typeof ListSessionsV2ResponseSchema>;
-export const SessionSnapshotV2Schema=z.strictObject({session:SessionSummaryV2Schema,activeTurn:z.object({id:CatalogId,sessionId:CatalogId,commandId:z.string(),status:z.enum(["queued","running","waiting_approval","interrupting","completed","failed","cancelled","outcome_unknown"]),prompt:z.string(),generation:z.number().int().nonnegative().optional(),startedAt:z.string().optional(),finishedAt:z.string().optional()}).optional(),pendingApprovals:z.array(z.unknown()),/** Timeline-delivered canonical snapshots carry a zeroed pendingInteractions marker: the authoritative pending interactions travel in the payload's `interactions` summary, not in the snapshot. The host always emits the key ([]) when an interaction directory exists; the RPC snapshot omits it. */pendingInteractions:z.array(z.unknown()).optional()});
+export const SessionSnapshotV2Schema = z.strictObject({
+  session: SessionSummaryV2Schema,
+  activeTurn: z.object({
+    id: CatalogId, sessionId: CatalogId, commandId: z.string(),
+    status: z.enum(["queued", "running", "waiting_approval", "interrupting", "completed", "failed", "cancelled", "outcome_unknown"]),
+    prompt: z.string(), generation: z.number().int().nonnegative().optional(),
+    startedAt: z.string().optional(), finishedAt: z.string().optional(),
+    /** Host-verified availability for this exact native Turn. */
+    steerAvailable: z.boolean().optional(),
+  }).optional(),
+  pendingApprovals: z.array(z.unknown()),
+  /** The authoritative interaction directory travels separately in canonical views. */
+  pendingInteractions: z.array(z.unknown()).optional(),
+});
 export type SessionSnapshotV2=z.infer<typeof SessionSnapshotV2Schema>;
 export const WorkspaceSummaryV2Schema = z.strictObject({workspaceId:CatalogId,label:z.string(),kind:z.enum(["local","worktree"]),state:z.enum(["active","needs_verification","disabled"]),repositoryId:CatalogId});
 export const ProviderInstanceSummaryV2Schema = z.strictObject({providerInstanceId:CatalogId,provider:Provider,state:z.enum(["configured","unconfigured","disabled"]),verification:z.strictObject({state:z.enum(["unverified","verified","unsupported"]),runtimeVersion:z.string().optional()})});
@@ -52,7 +74,15 @@ export type RespondApprovalV2=z.infer<typeof RespondApprovalV2Schema>;
 export type ListSessionsV2=z.infer<typeof ListSessionsV2Schema>;
 
 export const SESSION_CATALOG_CAPABILITY = "session-registry-v1" as const;
+export const TURN_STEER_CAPABILITY = "turn-steer-v1" as const;
+export const TURN_INTERRUPT_TARGET_CAPABILITY = "turn-interrupt-target-v1" as const;
+export const SESSION_DIRECTORY_WATCH_CAPABILITY = "session-directory-watch-v1" as const;
+export const SESSION_DIRECTORY_DELTA_CAPABILITY = "session-directory-delta-v1" as const;
+export const SESSION_DIRECTORY_DELTA_LIMIT = 32;
+export const SessionDirectoryWatchRequestSchema = z.strictObject({ enabled: z.boolean() });
+export const SessionDirectoryWatchResponseSchema = z.strictObject({ watching: z.boolean() });
 export const SESSION_CATALOG_METHOD_SCOPES = Object.freeze({
   "workspace.list": "session:read", "provider.list": "session:read", "session.list": "session:read", "session.getSnapshot": "session:read",
-  "session.createNew": "session:write", "session.rename": "session:write", "session.archive": "session:write", "session.unarchive": "session:write", "session.closeRuntime": "session:write",
+  "session.watchDirectory": "session:read",
+  "session.createNew": "session:write", "session.rename": "session:write", "session.archive": "session:write", "session.unarchive": "session:write", "session.closeRuntime": "session:write", "session.steerTurn": "session:write",
 } as const);

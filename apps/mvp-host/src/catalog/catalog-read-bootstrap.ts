@@ -101,7 +101,7 @@ export function registerCatalogReadMetadata(catalog: CatalogStore, owner: HostOw
                 if (existing.provider !== input.provider) throw new CatalogError("PROVIDER_REGISTRATION_CONFLICT");
                 continue;
             }
-            catalog.putProvider({ ...input, config: { environment: input.config.environment, sandboxRequired: true, ...(input.config.model ? { model: input.config.model } : {}) }, state: "unconfigured", verification: { state: "unverified", capabilities: [] } });
+            catalog.putProvider({ ...input, config: input.config, state: "unconfigured", verification: { state: "unverified", capabilities: [] } });
         }
         if (options.readiness?.available) {
             const at = new Date().toISOString();

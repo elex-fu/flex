@@ -1,5 +1,6 @@
 import type { SessionEvent } from "@flyx/mvp-protocol";
 import type { HostCatalog } from "./host-catalog.js";
+import { HOST_SHUTDOWN_DEADLINE_MS } from "../lifecycle/host-lifecycle.js";
 import { OrchestratorError, type SessionOrchestrator, type RuntimeCloseReport, type StartTurnResponse, type ControlResponse } from "../session/orchestrator.js";
 import type { AdapterStatus } from "../provider/types.js";
 import { publicValue, publicEvent, publicGitDiff, publicGitStatus } from "../api/public-projection.js";
@@ -57,7 +58,7 @@ export class CatalogLegacyHost {
         return () => this.transports.delete(close);
     }
     close(): void { void this.closeAndWait().catch(() => undefined); }
-    closeAndWait(deadlineMs = 5000): Promise<RuntimeCloseReport> {
+    closeAndWait(deadlineMs = HOST_SHUTDOWN_DEADLINE_MS): Promise<RuntimeCloseReport> {
         if (this.closing)
             return this.closing;
         if (this.options.closeAndWait) {

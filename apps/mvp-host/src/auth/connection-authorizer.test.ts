@@ -11,13 +11,14 @@ describe("connection scope authorization", () => {
 
   it("keeps writes, approvals and device administration independently scoped", () => {
     const reader = { scopes: new Set(["host:read", "session:read", "access:self"]) };
-    for (const method of ["host.bootstrap", "host.getStatus", "host.getDescriptor", "host.getSnapshot", "session.getEvents", "session.subscribe", "session.getDiff", "command.getReceipt", "access.refresh", "access.revokeSelf"]) {
+    for (const method of ["host.bootstrap", "host.getStatus", "host.getDescriptor", "host.getSnapshot", "session.getEvents", "session.subscribe", "session.watchDirectory", "session.getDiff", "session.listChildTasks", "session.listQueuedTurns", "command.getReceipt", "access.refresh", "access.revokeSelf"]) {
       expect(() => assertMethodScope(reader, method)).not.toThrow();
     }
-    for (const method of ["session.startTurn", "session.interrupt", "approval.respond", "access.listDevices", "access.revokeDevice", "access.revokeAll"]) {
+    for (const method of ["session.startTurn", "session.interrupt", "session.steerTurn", "session.editQueuedTurn", "session.moveQueuedTurn", "session.resumeQueuedTurns", "session.createChildTask", "approval.respond", "access.listDevices", "access.revokeDevice", "access.revokeAll"]) {
       expect(() => assertMethodScope(reader, method)).toThrow("permission");
     }
     expect(() => assertMethodScope(new Set(["session:write"]), "approval.respond")).toThrow("approval:write");
+    expect(() => assertMethodScope(new Set(["host:read"]), "session.watchDirectory")).toThrow("session:read");
     expect(() => assertMethodScope(new Set(["access:admin"]), "session.startTurn")).toThrow("session:write");
   });
 

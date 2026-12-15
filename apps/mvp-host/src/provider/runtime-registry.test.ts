@@ -113,4 +113,30 @@ describe("runtime evidence and ownership", () => {
     registry.observe(fenceAdapterEvent(context, { kind: "turn_completed", result: "actual terminal", costUsd: 0, numTurns: 1 }));
     settle({ status: "completed", providerSessionId: "native" }); expect((await run.outcome).evidence.kind).toBe("native-terminal");
   });
+  it("fences steer by attempt and preserves the original native terminal after an unconfirmed steer", async () => {
+    let settle!: (outcome: TurnOutcome) => void;
+    const driver = adapter({ status: "failed", error: "unused" });
+    driver.runTurn = () => new Promise((resolve) => { settle = resolve; });
+    const steer = vi.fn(async () => { throw new Error("Unconfirmed native delivery"); });
+    const registry = new RuntimeRegistry();
+    registry.register(context.runtimeId, driver);
+    const run = registry.begin(context, { prompt: "original" });
+    await expect(registry.steerTurn(context, "clarification")).resolves.toMatchObject({ status: "not_dispatched", error: "STEER_UNSUPPORTED" });
+    driver.steerTurn = steer;
+
+    await expect(registry.steerTurn({ ...context, attemptId: "old-attempt" }, "stale")).resolves.toMatchObject({ status: "not_dispatched" });
+    expect(steer).not.toHaveBeenCalled();
+    await expect(registry.steerTurn(context, "clarification")).resolves.toMatchObject({ status: "outcome_unknown", evidence: { kind: "unknown" } });
+    expect(steer).toHaveBeenCalledExactlyOnceWith(context, "clarification");
+
+    const terminal = { kind: "native-terminal", sourceId: "native-result" } as const;
+    registry.observe(fenceAdapterEvent(context, { kind: "turn_completed", result: "original result", costUsd: 0, numTurns: 1, terminalEvidence: terminal }));
+    await expect(registry.steerTurn(context, "late")).resolves.toMatchObject({ status: "already_terminal", evidence: terminal });
+    expect(steer).toHaveBeenCalledTimes(1);
+    settle({ status: "completed", providerSessionId: "native" });
+    const outcome = await run.outcome;
+    expect(outcome).toMatchObject({ status: "completed", evidence: terminal });
+    registry.finish(context, outcome);
+    expect(registry.isBusy(context.runtimeId)).toBe(false);
+  });
 });

@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,6 +19,46 @@ const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../../..")
 const runFile = promisify(execFile);
 
 describe("Host management command isolation", () => {
+  it("reclaims an exited settled Host and preserves the owner of an unresolved Turn", async () => {
+    const temporary = await mkdtemp(join(tmpdir(), "flyx-owner-cli-"));
+    const identityDirectory = join(temporary, "identity");
+    const databasePath = join(temporary, "host.sqlite");
+    const coordinationDirectory = join(temporary, `flyx-owners-${process.getuid?.() ?? "user"}`);
+    const env = { ...process.env, TMPDIR: temporary, FLYX_DB: databasePath, FLYX_IDENTITY_DIR: identityDirectory };
+    const run = (entry: string[]) => runFile(process.execPath, ["--import", "tsx", ...entry], { env, cwd: repoRoot, timeout: 10_000 });
+    const reclaim = () => run(["apps/mvp-host/src/main.ts", "owner", "reclaim"]);
+    const leaveExitedOwner = (queued: boolean) => run(["--input-type=module", "-e", `
+      import { HostOwnerLock } from "./apps/mvp-host/src/lifecycle/host-owner.ts";
+      import { openOwned } from "./apps/mvp-host/src/storage/open-store.ts";
+      const databasePath = process.env.FLYX_DB;
+      const owner = HostOwnerLock.acquire({ databasePath, identityDirectory: process.env.FLYX_IDENTITY_DIR });
+      const store = openOwned({ databasePath, owner });
+      if (process.argv[1] === "queued") {
+        const session = store.createSession("/missing-workspace", "codex");
+        store.createTurn({ sessionId: session.id, turnId: "original-queued", commandId: "original-command",
+          requestHash: "original-request", prompt: "Leave the original Turn untouched", generation: 1 });
+      }
+      store.close();
+      process.exit(0);
+    `, queued ? "queued" : "settled"]);
+    const ownerFiles = async () => {
+      const files = (await readdir(coordinationDirectory)).sort();
+      return Promise.all(files.map(async (file) => [file, await readFile(join(coordinationDirectory, file), "utf8")]));
+    };
+    try {
+      const live = HostOwnerLock.acquire({ databasePath, identityDirectory, coordinationDirectory });
+      try { await expect(reclaim()).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining("cannot be proven exited") }); }
+      finally { live.release(); }
+      await leaveExitedOwner(false);
+      expect(JSON.parse((await reclaim()).stdout)).toEqual({ ownershipReleased: true });
+      expect(await ownerFiles()).toEqual([]);
+      await leaveExitedOwner(true);
+      const original = await ownerFiles();
+      await expect(reclaim()).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining("ORIGINAL_TURN_UNRESOLVED") });
+      expect(await ownerFiles()).toEqual(original);
+    } finally { await rm(temporary, { recursive: true, force: true }); }
+  }, 30_000);
+
   it("lists and revokes without provider recovery, and cannot bypass local key-rotation confirmation", async () => {
     const temporary = await mkdtemp(join(tmpdir(), "flyx-cli-test-"));
     const databasePath = join(temporary, "host.sqlite");

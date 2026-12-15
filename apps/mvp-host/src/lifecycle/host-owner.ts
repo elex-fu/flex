@@ -175,6 +175,8 @@ function readRecord(path: string): { record: OwnerRecord; stat: Stats } {
   } finally { closeSync(fd); }
 }
 
+const quiescentOwnerExit = Symbol("quiescentOwnerExit");
+
 /** Shared by Host owner and checkout lease; every mutation uses the guard. */
 export class ExclusiveFileLock {
   private released = false;
@@ -189,6 +191,8 @@ export class ExclusiveFileLock {
   static acquire(options: {
     directory: string; resourceKey: string; ownerId: string; ownerGeneration: number;
     purpose: string; inspector: ProcessInspector; reclaimStale?: boolean; recovery?: OwnershipRecoveryAuthorization;
+    /** Turn admission may wait for a proven live checkout owner. This never reclaims the lock. */
+    classifyContention?: true;
   }): ExclusiveFileLock {
     const directory = privateCoordinationDirectory(options.directory);
     const key = createHash("sha256").update(options.resourceKey).digest("hex");
@@ -196,7 +200,20 @@ export class ExclusiveFileLock {
     return this.guarded(path, () => {
       try {
         const current = readRecord(path);
-        if (!options.reclaimStale) throw new HostOwnershipError("HOST_ALREADY_OWNED", "Another Host or unresolved owner holds this resource. Offline maintenance must verify that owner has exited.");
+        if (!options.reclaimStale) {
+          if (options.classifyContention) {
+            if (current.record.resourceKey !== options.resourceKey) throw new HostOwnershipError("HOST_OWNER_UNKNOWN", "Checkout owner record does not match the resource.");
+            if (current.record.retainedReason) throw new HostOwnershipError("OWNER_RECOVERY_REQUIRED", "Checkout is retained until the original execution is reconciled.");
+            // The caller already holds this invocation's verified Host owner.
+            // On macOS, the ordinary lock record may lack a process birth stamp.
+            if (current.record.ownerId !== options.ownerId || current.record.ownerGeneration !== options.ownerGeneration) {
+              const { state } = options.inspector.inspect(current.record.process);
+              if (state === "exited") throw new HostOwnershipError("OWNER_RECOVERY_REQUIRED", "Original checkout owner exited without releasing the checkout.");
+              if (state === "unknown") throw new HostOwnershipError("HOST_OWNER_UNKNOWN", "Original checkout owner could not be verified.");
+            }
+          }
+          throw new HostOwnershipError("HOST_ALREADY_OWNED", "Another Host or unresolved owner holds this resource. Offline maintenance must verify that owner has exited.");
+        }
         if (current.record.retainedReason || options.recovery) {
           if (!options.recovery) throw new HostOwnershipError("OWNER_RECOVERY_REQUIRED", "Previous Host retained this resource because execution could not be proven stopped; reconcile execution before releasing it.");
           verifyRecovery(current.record, options.recovery);
@@ -372,9 +389,9 @@ export class ExclusiveFileLock {
     });
   }
 
-  release(): void {
+  release(authorization?: typeof quiescentOwnerExit): void {
     if (this.released) return;
-    if (this.heldGuard && !this.recoveryCleared) throw new HostOwnershipError("OWNER_RECOVERY_REQUIRED", "Held crash recovery cannot release original ownership without committed stop evidence.");
+    if (this.heldGuard && !this.recoveryCleared && authorization !== quiescentOwnerExit) throw new HostOwnershipError("OWNER_RECOVERY_REQUIRED", "Held crash recovery cannot release original ownership without committed stop evidence.");
     if (this.record.retainedReason) throw new HostOwnershipError("OWNER_RECOVERY_REQUIRED", "Host owner must remain in place until retained execution is reconciled.");
     try {
       this.withGuard(() => {
@@ -413,16 +430,18 @@ export function assertHostOwner(owner: HostOwnerHandle): void {
 }
 
 export class HostOwnerLock {
-  /** Offline journal/evidence scope. Retained records are unchanged until committed proof clears them. */
-  static acquireForRecoveryMaintenance(options: Omit<HostOwnerOptions, "mode" | "reclaimStale" | "recovery">): RecoveryMaintenanceOwnerHandle {
+  /** Offline journal/evidence scope. Local reclaim may hold exact original checkouts while settling their journals. */
+  static acquireForRecoveryMaintenance(options: Omit<HostOwnerOptions, "mode" | "reclaimStale" | "recovery">,
+    verifyQuiescence?: (owner: RecoveryMaintenanceOwnerHandle, holdCheckout: (workspace: string, turnId: string) => boolean) => boolean): RecoveryMaintenanceOwnerHandle {
     if (options.databasePath === ":memory:") throw new HostOwnershipError("OFFLINE_OWNER_REQUIRED", "Recovery maintenance requires an existing retained file-backed Host.");
     const databasePath = canonicalPath(options.databasePath);
     const identityDirectory = canonicalPath(options.identityDirectory ?? join(dirname(databasePath), "identity"));
     const coordinationDirectory = privateCoordinationDirectory(options.coordinationDirectory ?? defaultCoordinationDirectory());
+    const inspector = options.inspector ?? new SystemProcessInspector();
     const resourceKeys = [`db:${databasePath}`, `identity:${identityDirectory}`].sort();
     const locks: ExclusiveFileLock[] = [];
     try {
-      for (const resourceKey of resourceKeys) locks.push(ExclusiveFileLock.acquireRetainedForMaintenance({ directory: coordinationDirectory, resourceKey, inspector: options.inspector ?? new SystemProcessInspector(), allowUnretainedCrash: true }));
+      for (const resourceKey of resourceKeys) locks.push(ExclusiveFileLock.acquireRetainedForMaintenance({ directory: coordinationDirectory, resourceKey, inspector, allowUnretainedCrash: true }));
       const first = locks[0]!.ownership();
       if (locks.some((lock) => lock.ownership().ownerId !== first.ownerId || lock.ownership().ownerGeneration !== first.ownerGeneration)) {
         throw new HostOwnershipError("HOST_OWNER_UNKNOWN", "Retained DB and identity resources belong to different Host invocations.");
@@ -456,9 +475,39 @@ export class HostOwnerLock {
       },
       release: () => {
         if (closed) return;
-        if (!recoveryAuthorized || retainedReason) throw new HostOwnershipError("OWNER_RECOVERY_REQUIRED", "Recovery maintenance cannot release original ownership without committed stop evidence.");
+        let authorization: typeof quiescentOwnerExit | undefined;
+        if (!recoveryAuthorized && verifyQuiescence && locks.every((lock) => {
+          const record = lock.ownership();
+          return record.purpose === "host" && !record.retainedReason;
+        })) {
+          const checkouts: ExclusiveFileLock[] = [];
+          const holdCheckout = (workspace: string, turnId: string): boolean => {
+            handle.assertActive();
+            const resourceKey = `workspace:${workspace}`;
+            if (realpathSync(workspace) !== workspace) throw new HostOwnershipError("OWNER_RECOVERY_EVIDENCE_INVALID", "Recovery requires the exact original canonical checkout.");
+            let lock: ExclusiveFileLock;
+            try { lock = ExclusiveFileLock.acquireRetainedForMaintenance({ directory: coordinationDirectory, resourceKey, inspector, allowUnretainedCrash: true }); }
+            catch (error) { if (errorCode(error) === "ENOENT") return false; throw error; }
+            checkouts.push(lock);
+            const record = lock.ownership();
+            if (record.ownerId !== handle.ownerId || record.ownerGeneration !== handle.generation || record.purpose !== `workspace:${turnId}` || record.retainedReason) {
+              throw new HostOwnershipError("OWNER_RECOVERY_EVIDENCE_INVALID", "Recovery requires the unretained checkout lease of the original Turn.");
+            }
+            return true;
+          };
+          try {
+            handle.assertActive();
+            if (verifyQuiescence(handle, holdCheckout) !== true) throw new HostOwnershipError("HOST_OWNER_RECLAIM_BLOCKED", "The original execution journal must prove quiescence before releasing ownership.");
+            handle.assertActive();
+            checkouts.forEach((lock) => lock.assertActive());
+            for (const lock of checkouts) lock.release(quiescentOwnerExit);
+            authorization = quiescentOwnerExit;
+          } finally { for (const lock of checkouts.reverse()) lock.closeMaintenance(); }
+        }
+        if ((!recoveryAuthorized && !authorization) || retainedReason) throw new HostOwnershipError("OWNER_RECOVERY_REQUIRED", "Recovery maintenance cannot release original ownership without committed stop evidence.");
+        handle.assertActive();
         const failures: unknown[] = [];
-        for (const lock of [...locks].reverse()) { try { lock.release(); } catch (error) { failures.push(error); } }
+        for (const lock of [...locks].reverse()) { try { lock.release(authorization); } catch (error) { failures.push(error); } }
         closed = true;
         if (failures.length) throw new AggregateError(failures, "Recovery owner release could not verify every resource.");
       },

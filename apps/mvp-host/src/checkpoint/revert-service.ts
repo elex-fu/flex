@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
-import type { CheckpointRevertEvidence, CheckpointRevertOperation, SessionEvent } from "@flyx/mvp-protocol";
+import type { CheckpointRevertEvidence, CheckpointRevertOperation, CheckpointRevertProgress, SessionEvent } from "@flyx/mvp-protocol";
 import { CommandEngine, hashCommandRequest } from "../orchestration/command-engine.js";
 import { assertReceiptRequest } from "../orchestration/command-contract.js";
 import type { CommandPlan, CommandReceiptInput, CommandRequest, ExecutionIntentInput, ExecutionIntentRow } from "../orchestration/command-contract.js";
@@ -15,7 +15,7 @@ import { RevertStore, publicRevertOperation } from "./revert-store.js";
 import { CHECKPOINT_POLICY_VERSION, CheckpointError } from "./types.js";
 import type { CheckpointManifest, CheckpointPreviewPlan } from "./types.js";
 import { RevertCrash } from "./revert-types.js";
-import type { NativeRevertMutation, NativeRevertMutationJournal, NativeRevertMutationReceipt } from "./native-revert-drivers.js";
+import type { NativeRevertDispatchAuthority, NativeRevertMutation, NativeRevertMutationJournal, NativeRevertMutationReceipt } from "./native-revert-drivers.js";
 import type { FileState, NativeRevertDriver, NativeRevertPreparation, NativeRevertProof, NativeRevertRequest, RestoreInspection, RestoreTarget, RevertAcceptInput, RevertAcquisition, RevertCommand, RevertOperation, RevertRecoveryEvidence, RevertStep } from "./revert-types.js";
 
 export const REVERT_INTENT_KIND = "checkpoint_revert";
@@ -29,7 +29,7 @@ export type RevertServiceOptions = {
   verifyLeaseSuccession?: (proof:LeaseSuccession)=>boolean|Promise<boolean>;
   native?: NativeRevertDriver;
   /** Binds concrete managed drivers to this Service's Engine-owned durable journal. */
-  nativeFactory?: (journal: NativeRevertMutationJournal) => NativeRevertDriver;
+  nativeFactory?: (journal: NativeRevertMutationJournal, authority: NativeRevertDispatchAuthority) => NativeRevertDriver;
   /** Must prove original helper/owner workspace writers stopped. A missing handle is not proof. */
   proveQuiescence: (operation:RevertOperation)=>Promise<{proven:boolean;proofId:string}>;
   /** Synchronous actual R09/native projection, using this same DB. Throwing or returning a Promise rolls back success. */
@@ -58,7 +58,7 @@ export class RevertService {
     this.store=new RevertStore(options.engine.store.db);
     this.nativeMutationJournal={claim:(mutation)=>this.claimNativeMutation(mutation),get:(operationId,requestId)=>this.getNativeMutation(operationId,requestId),record:(mutation,receipt)=>this.recordNativeMutation(mutation,receipt)};
     if(options.native && options.nativeFactory)throw new Error("NATIVE_DRIVER_CONFIGURATION_CONFLICT");
-    this.native=options.nativeFactory?.(this.nativeMutationJournal) ?? options.native;
+    this.native=options.nativeFactory?.(this.nativeMutationJournal,{contextFor:(mutation)=>this.nativeMutationContext(mutation),assertDispatch:(mutation)=>this.assertNativeMutationDispatch(mutation)}) ?? options.native;
   }
   seal():void {this.sealed=true;this.store.seal();this.options.restore.seal();}
   private assertOpen():void {if(this.sealed)throw new CheckpointError("REVERT_SEALED","Revert execution is sealed");}
@@ -107,6 +107,15 @@ export class RevertService {
   }
   getOperation(input:{sessionId:string;actorId:string;operationId:string}):CheckpointRevertOperation {
     return publicRevertOperation(this.store.require(input.operationId,input.sessionId,input.actorId));
+  }
+  getProgress(sessionId: string, operationId?: string): CheckpointRevertProgress | null {
+    const operation = this.store.findProgressOperation(sessionId, operationId);
+    if (!operation) return null;
+    const progress = publicRevertOperation(operation);
+    return { sessionId: progress.sessionId, operationId: progress.operationId, mode: progress.mode,
+      stage: progress.stage, status: progress.status, revision: progress.revision,
+      totalSteps: progress.totalSteps, appliedSteps: progress.appliedSteps, recoveryRequired: progress.recoveryRequired,
+      ...(progress.errorCode ? { errorCode: progress.errorCode } : {}) };
   }
   async drain(deadlineMs=5000):Promise<boolean> {
     let timer:ReturnType<typeof setTimeout>|undefined;

@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { describe, expect, it } from "vitest";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -20,7 +21,7 @@ import {
   type NativeRevertJournalRecord, type NativeRevertMutation, type NativeRevertMutationJournal, type TrustedNativeRevertCapability,
 } from "./native-revert-drivers.js";
 import type { NativeRevertRequest } from "./revert-types.js";
-import type { AdapterEvent } from "../provider/types.js";
+import type { AdapterEvent, DispatchContext } from "../provider/types.js";
 
 /**
  * R6 L2 real-Provider full-revert acceptance. These tests run the REAL native
@@ -151,6 +152,7 @@ describe("R6 L2 real native revert (Codex)", () => {
       // macOS settles as managed-group-stop evidence, which hasValidProcessStop accepts.
       expect(stop.stopped && stop.records.length > 0 && stop.records.every(hasValidProcessStop)).toBe(true);
       expect(outcome.status).toBe("completed");
+      assert.ok(outcome.providerSessionId, "a completed native Turn must return its conversation ID");
       return outcome.providerSessionId;
     };
     try {
@@ -163,6 +165,8 @@ describe("R6 L2 real native revert (Codex)", () => {
 
       const history = await port.read(baseHandle(thread));
       expect(history.entries.length).toBe(3);
+      const firstEntry = history.entries[0];
+      assert.ok(firstEntry);
       const originalHandle = bindingFor(thread);
 
       // 1. Real full revert: drop the third turn back to the a12 boundary.
@@ -175,7 +179,7 @@ describe("R6 L2 real native revert (Codex)", () => {
       expect(proof.state).toBe("applied");
       const after = await port.read(baseHandle(thread));
       expect(after.entries.length).toBe(2);
-      expect(after.entries.map((entry) => entry.id)).toEqual(anchors.get("a12")!.historyBoundary!.lastId ? [history.entries[0].id, anchors.get("a12")!.historyBoundary!.lastId] : after.entries.map((entry) => entry.id));
+      expect(after.entries.map((entry) => entry.id)).toEqual([firstEntry.id, anchors.get("a12")!.historyBoundary!.lastId]);
 
       // 2. Crash between claim and dispatch: unknown, no re-send, history unchanged.
       const journalCrash = memoryJournal();
@@ -277,6 +281,7 @@ describe("R6 L2 real native revert (Claude)", () => {
       // macOS settles as managed-group-stop evidence, which hasValidProcessStop accepts.
       expect(stop.stopped && stop.records.length > 0 && stop.records.every(hasValidProcessStop)).toBe(true);
       expect(outcome.status).toBe("completed");
+      assert.ok(outcome.providerSessionId, "a completed native Turn must return its conversation ID");
       return outcome.providerSessionId;
     };
     try {

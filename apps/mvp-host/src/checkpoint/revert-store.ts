@@ -17,6 +17,23 @@ export class RevertStore {
     if (operation.sessionId !== sessionId || actorId && operation.actorId !== actorId) throw new CheckpointError("REVERT_SCOPE_MISMATCH", "Revert belongs to another actor or Session");
     return operation;
   }
+  findProgressOperation(sessionId: string, operationId?: string): RevertOperation | undefined {
+    this.assertOpen();
+    const row = (operationId === undefined ? this.db.prepare(`SELECT op.operation_id, op.operation_json
+      FROM checkpoint_revert_operations op JOIN sessions session ON session.id = op.session_id
+      LEFT JOIN checkpoint_revert_gates gate ON gate.session_id = session.id AND gate.operation_id = op.operation_id
+        AND gate.state = 'blocked' AND session.recovery_state = 'blocked'
+        AND gate.recovery_revision = session.recovery_revision AND session.active_turn_id IS NULL
+      WHERE op.session_id = ? ORDER BY gate.operation_id IS NOT NULL DESC, op.created_at DESC, op.rowid DESC LIMIT 1`).get(sessionId)
+      : this.db.prepare(`SELECT operation_id, operation_json FROM checkpoint_revert_operations WHERE session_id = ? AND operation_id = ?`)
+        .get(sessionId, operationId)) as { operation_id: string; operation_json: string } | undefined;
+    if (!row) return undefined;
+    const operation = JSON.parse(row.operation_json) as RevertOperation;
+    if (operation.sessionId !== sessionId || operation.operationId !== row.operation_id) {
+      throw new CheckpointError("REVERT_SCOPE_MISMATCH", "Revert journal changed its original binding");
+    }
+    return operation;
+  }
   listBlocked(sessionId: string): RevertOperation[] {
     this.assertOpen();
     return (this.db.prepare("SELECT operation_json FROM checkpoint_revert_operations WHERE session_id = ? AND status NOT IN ('completed','rolled_back') ORDER BY created_at")
@@ -99,8 +116,10 @@ export class RevertStore {
   private inTransaction(): void { this.assertOpen();if (!this.db.inTransaction) throw new Error("REVERT_ENGINE_TRANSACTION_REQUIRED"); }
 }
 export function publicRevertOperation(operation: RevertOperation): CheckpointRevertOperation {
+  // The durable failure gate and last proved phase are separate facts.
+  const stage = operation.stage === "partial_failure" ? operation.lastCompletedStage ?? operation.stage : operation.stage;
   return {operationId:operation.operationId,sessionId:operation.sessionId,checkpointId:operation.targetCheckpointId,mode:operation.mode,
-    stage:operation.stage,status:operation.status,revision:operation.revision,sessionRevision:operation.sessionRevision,
+    stage,status:operation.status,revision:operation.revision,sessionRevision:operation.sessionRevision,
     totalSteps:operation.steps.length,appliedSteps:operation.steps.filter((step) => step.state === "applied").length,
     ...(operation.safetyCheckpointId ? {safetyCheckpointId:operation.safetyCheckpointId}: {}),...(operation.errorCode ? {errorCode:operation.errorCode}: {}),
     ...(operation.newEpoch ? {epoch:operation.newEpoch}: {}),recoveryRequired:operation.status !== "completed" && operation.status !== "rolled_back",

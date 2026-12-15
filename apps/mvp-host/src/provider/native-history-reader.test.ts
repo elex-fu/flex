@@ -71,4 +71,18 @@ describe("explicit native history inspection", () => {
       await writeFile(path, JSON.stringify(result) + "\n" + JSON.stringify(result) + "\n"); expect(await readClaudeTranscript(claude, source)).toMatchObject({ state: "unknown" });
     } finally { await rm(root, { recursive: true, force: true }); }
   });
+  it("binds the captured SDK result to the original main transcript message", async () => {
+    const root = await mkdtemp(join(tmpdir(), "flyx-claude-result-projection-"));
+    try {
+      const path = join(root, "history.jsonl"), claude = { ...handle, provider: "claude" as const };
+      const message = { type: "assistant", uuid: "sdk-message", sessionId: handle.nativeSessionId, isSidechain: false };
+      const anchor = { contextDigest: digest(handle.context), resultUuid: "sdk-result", resultDigest: digest({ uuid: "sdk-result" }),
+        claudeResult: { assistantUuid: message.uuid, status: "completed" as const } };
+      const source = { path, format: "claude-sdk-result-v1" as const, runtimeVersion: "verified-v1", sessionId: "session", providerInstanceId: "instance", configurationFingerprint: "config", anchor };
+      await writeFile(path, JSON.stringify(message) + "\n");
+      expect(await readClaudeTranscript(claude, source)).toMatchObject({ state: "terminal", status: "completed" });
+      await writeFile(path, JSON.stringify({ ...message, isSidechain: true }) + "\n");
+      expect(await readClaudeTranscript(claude, source)).toMatchObject({ state: "unknown", reason: "claude_transcript_anchor_mismatch" });
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
 });

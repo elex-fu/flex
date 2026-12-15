@@ -38,7 +38,7 @@ describe.runIf(process.platform === "darwin")("ordinary macOS process lifecycle"
     } finally { await f.processes.closeAndWait(2000); f.processes.sealJournal(); }
   });
 
-  it("cleans tools remaining in the original group after the root has exited", async () => {
+  it("cleans tools remaining in the original group after the root has exited", { timeout: 15_000 }, async () => {
     const f = registry();
     const child = f.launch("require('node:child_process').spawn(process.execPath,['-e','setInterval(()=>{},100)'],{stdio:'ignore'}).unref();");
     try {

@@ -48,7 +48,12 @@ async function fixture(driftBeforeDispatch = false) {
       runtimeOptions: () => ({ adapter, canReleaseWorkspace: () => true, executionHooks: { beforeDispatch: async () => { if (driftBeforeDispatch) drift = true; } } }) },
     server: { pairingConfirmation: () => true, port: 0, webRoot: join(root, "no-web"), connectivity: parseConnectivityConfig({ FLYX_CONNECTIVITY_MODE: "local", FLYX_RELAY_ENABLED: "0", FLYX_ALLOW_INSECURE_HTTP: "1" }) },
   });
-  closes.push(async () => { await application.stop().catch(() => {}); await removeFixture(workspace); rmSync(root, { recursive: true, force: true }); });
+  closes.push(async () => {
+    // This fixture has no native Provider. Bound teardown explicitly so the
+    // intentionally withdrawn readiness does not consume the production budget.
+    await Promise.allSettled([application.lifecycle.closeAndWait(5_000), application.stop()]);
+    await removeFixture(workspace); rmSync(root, { recursive: true, force: true });
+  });
   const operations = createActivationOperationStore({ db: store.db, workspace: (id) => application.catalog.catalog.workspace(id), provider: (id) => application.catalog.catalog.provider(id) }, { guard: () => owner.assertActive() });
   // Workspace verification is a separate owner step in production: the
   // read-only bootstrap never derives checkout identity from configuration.

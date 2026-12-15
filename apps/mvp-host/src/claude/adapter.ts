@@ -32,6 +32,7 @@ import type { ProcessStopResult } from "../lifecycle/managed-process-registry.js
 import { sameDispatchContext } from "../provider/runtime-registry.js";
 import { dispatchContextForTurn, fenceAdapterEvent } from "./types.js";
 import { digest } from "../storage/recovery-store.js";
+import { claudeResultStatus, type ClaudeResultProjection } from "../provider/native-history.js";
 
 import { ClaudeQuestionBridge } from "../interaction/native-question-bridge.js";
 import { parseClaudeQuestions } from "../interaction/native-question-codec.js";
@@ -72,10 +73,12 @@ type ActiveQuery = {
   providerSessionId?: string;
   pending: Map<string, PendingApproval>;
   interruptRequested: boolean;
+  interruptReason?: string;
   interruptAcknowledged: boolean;
   interruptTimedOut: boolean;
   resultSeen: boolean;
   assistantItemId?: string;
+  nativeAssistant?: { uuid: string; sessionId: string };
   assistantText: Map<string, string>;
   assistantTruncated: Set<string>;
   toolItems: Map<string, string>;
@@ -89,6 +92,10 @@ export type ClaudeAdapterOptions = ManagedRuntimeOptions & {
   workspace: string;
   onEvent?: AdapterEventHandler;
   maxBudgetUsd?: number;
+  maxTurns?: number;
+  turnTimeoutMs?: number;
+  /** Validated against this SDK's supported effort levels before any query. */
+  effort?: string;
   questionContractEvidence?: QuestionContractEvidence;
   questionVerificationMode?: boolean;
   interactionEvidenceSource?: "native" | "fixture";
@@ -116,6 +123,7 @@ export type ClaudeNativeTerminalReceipt = Readonly<{
   resultUuid: string;
   resultDigest: string;
   interruptAcknowledged?: true;
+  claudeResult?: ClaudeResultProjection;
 }>;
 
 export class ClaudeAdapter implements ProviderAdapter {
@@ -124,6 +132,9 @@ export class ClaudeAdapter implements ProviderAdapter {
   private readonly onEvent: AdapterEventHandler | undefined;
   private readonly onNativeTerminalReceipt: ((receipt: ClaudeNativeTerminalReceipt) => void) | undefined;
   private readonly maxBudgetUsd: number;
+  private readonly maxTurns: number;
+  private readonly turnTimeoutMs: number;
+  private readonly effort: import("@anthropic-ai/claude-agent-sdk").EffortLevel | undefined;
   private readonly workspaceRealpathPromise: Promise<string>;
   private active: ActiveQuery | undefined;
   private readonly questionBridge: ClaudeQuestionBridge<ActiveQuery>;
@@ -145,6 +156,12 @@ export class ClaudeAdapter implements ProviderAdapter {
     this.onEvent = options.onEvent;
     this.onNativeTerminalReceipt = options.onNativeTerminalReceipt;
     this.maxBudgetUsd = options.maxBudgetUsd ?? 5;
+    this.maxTurns = options.maxTurns ?? 20;
+    this.turnTimeoutMs = options.turnTimeoutMs ?? TURN_TIMEOUT_MS;
+    if (!Number.isFinite(this.maxBudgetUsd) || this.maxBudgetUsd <= 0 || !Number.isSafeInteger(this.maxTurns) || this.maxTurns < 1 || this.maxTurns > 1000
+      || !Number.isSafeInteger(this.turnTimeoutMs) || this.turnTimeoutMs < 1 || this.turnTimeoutMs > 86_400_000) throw new Error("CLAUDE_RUNTIME_PARAMETER_INVALID");
+    if (options.effort !== undefined && !["low", "medium", "high", "xhigh", "max"].includes(options.effort)) throw new Error("CLAUDE_EFFORT_UNSUPPORTED");
+    this.effort = options.effort as import("@anthropic-ai/claude-agent-sdk").EffortLevel | undefined;
     this.questionRuntimeVersion = process.env.FLYX_CLAUDE_EXECUTABLE ? "unverified" : BUNDLED_CLAUDE_VERSION;
     this.questionBridge = new ClaudeQuestionBridge<ActiveQuery>({provider:"claude",adapterVersion:SDK_VERSION,runtimeVersion:()=>this.questionRuntimeVersion,
       current:()=>this.active,emit:(active,event)=>this.emit(active,event),
@@ -269,7 +286,7 @@ export class ClaudeAdapter implements ProviderAdapter {
       active.query = this.queryFactory({ prompt, options: this.buildOptions(active, resumeSessionId) });
       active.timer = setTimeout(() => {
         if (this.active === active) void this.interrupt("turn_timeout");
-      }, TURN_TIMEOUT_MS);
+      }, this.turnTimeoutMs);
       try {
         for await (const message of active.query) {
           if (this.active !== active) continue;
@@ -307,6 +324,11 @@ export class ClaudeAdapter implements ProviderAdapter {
       // to the phone as a generic provider failure.
       if (active.interruptRequested && active.interruptAcknowledged
         && (resultMessage.terminal_reason === "aborted_tools" || resultMessage.terminal_reason === "aborted_streaming")) {
+        if (active.interruptReason === "turn_timeout") {
+          this.emit(active, { kind: "turn_failed", subtype: "turn_timeout", errors: ["Claude execution timed out"], terminalEvidence: evidence });
+          this.clearActive(active);
+          return { status: "failed", ...(providerSessionId ? { providerSessionId } : {}), error: "Claude execution timed out", evidence };
+        }
         this.emit(active, { kind: "turn_cancelled", reason: resultMessage.terminal_reason, terminalEvidence: evidence });
         this.clearActive(active);
         return { status: "cancelled", ...(providerSessionId ? { providerSessionId } : {}), evidence };
@@ -366,6 +388,7 @@ export class ClaudeAdapter implements ProviderAdapter {
     if (active.resultSeen) return "already_terminal";
     if (!active.query) return "unavailable";
     active.interruptRequested = true;
+    active.interruptReason ??= reason;
     this.cleanupApprovals(active, "aborted");
     try {
       await active.query.interrupt();
@@ -517,6 +540,7 @@ export class ClaudeAdapter implements ProviderAdapter {
       ...(pathOverride ? { pathToClaudeCodeExecutable: pathOverride } : {}),
       ...(resumeSessionId ? { resume: resumeSessionId } : {}),
       ...(this.model ? { model: this.model } : {}),
+      ...(this.effort ? { effort: this.effort } : {}),
       includePartialMessages: true,
       permissionMode: "default" as const,
       // Auth for a local Claude Code login is resolved from the user source. The
@@ -537,7 +561,7 @@ export class ClaudeAdapter implements ProviderAdapter {
       strictMcpConfig: true,
       persistSession: true,
       tools: [...SAFE_TOOLS].filter((tool) => tool !== "AskUserQuestion" || this.questionBridge.canHandle()),
-      maxTurns: 20,
+      maxTurns: this.maxTurns,
       maxBudgetUsd: this.maxBudgetUsd,
       systemPrompt: { type: "preset" as const, preset: "claude_code" as const },
       sandbox: {
@@ -707,6 +731,7 @@ export class ClaudeAdapter implements ProviderAdapter {
       return undefined;
     }
     if (message.type === "assistant") {
+      if (message.parent_tool_use_id == null && message.uuid && message.session_id) active.nativeAssistant = { uuid: message.uuid, sessionId: message.session_id };
       this.handleAssistantMessage(active, message);
       return undefined;
     }
@@ -741,6 +766,8 @@ export class ClaudeAdapter implements ProviderAdapter {
       // receipt recovery needs; it never fabricates a terminal by itself.
       if (active.nativeTerminal && message.session_id) {
         try {
+          const status = claudeResultStatus(message, active.interruptAcknowledged);
+          const assistant = active.nativeAssistant;
           this.onNativeTerminalReceipt?.(Object.freeze({
             turnId: active.turnId,
             attemptId: active.context.attemptId,
@@ -749,6 +776,7 @@ export class ClaudeAdapter implements ProviderAdapter {
             contextDigest: digest(active.context),
             resultUuid: message.uuid,
             resultDigest: digest(message),
+            ...(status && assistant?.sessionId === message.session_id ? { claudeResult: { assistantUuid: assistant.uuid, status } } : {}),
             ...(active.interruptAcknowledged ? { interruptAcknowledged: true as const } : {}),
           }));
         } catch { /* A refused receipt write only leaves the anchor absent; recovery stays fail-closed. */ }

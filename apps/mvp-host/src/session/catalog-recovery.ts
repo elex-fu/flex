@@ -302,10 +302,11 @@ export class CatalogRecoveryBindings {
       } } : {}),
       inspectWorkspace: async (target) => {
         this.assertIdentity(identity);
-        const state = await this.options.inspectWorkspace?.(target) ?? "unknown";
+        const observed = await this.options.inspectWorkspace?.(target) ?? "unknown";
         this.assertIdentity(identity);
         // An unloaded binding cannot silently remove somebody else's retained file resources.
-        return state === "clear" && unloaded && this.options.catalog.owner.retainedReason && !this.options.afterRecovery ? "unknown" : state;
+        if (unloaded && this.options.catalog.owner.retainedReason && !this.options.afterRecovery) return typeof observed === "string" ? "unknown" : { ...observed, state: "unknown" };
+        return observed;
       },
       ...(this.options.processInspector ? { processInspector: this.options.processInspector } : {}),
       ...(this.options.inspectBoundary ? { inspectBoundary: this.options.inspectBoundary } : {}),

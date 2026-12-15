@@ -43,6 +43,23 @@ export function decideAcceptTurn(facts: CommandFacts, request: CommandRequest, i
   ] };
 }
 
+export function decideSteer(facts: CommandFacts, request: CommandRequest, input: {
+  turnId: string; prompt: string; nativeSessionId: string; nativeTurnId: string;
+}, clock: DecisionClock): CommandPlan<{ turnId: string; status: "accepted" }> {
+  const session = requireSession(facts);
+  const turn = facts.activeTurn;
+  if (turn?.id !== input.turnId || turn.status !== "running" || session.activityState !== "running")
+    throw new Error("STEER_TARGET_NOT_ACTIVE");
+  if (!request.dispatchBinding || !turn.attemptId || turn.providerSessionId !== input.nativeSessionId || turn.nativeTurnId !== input.nativeTurnId)
+    throw new Error("TURN_STEER_UNAVAILABLE");
+  const response = { turnId: turn.id, status: "accepted" } as const;
+  return {
+    result: response, expectedRevision: session.revision, receipts: [receipt(request, "accepted", response)],
+    intents: [intent(request, turn, clock, "steer_turn", turn.id, input)],
+    events: [{ id: clock.id(), type: "turn.steer.requested", payload: { turnId: turn.id, commandId: request.commandId } }],
+  };
+}
+
 export function decideInterrupt(facts: CommandFacts, request: CommandRequest, clock: DecisionClock): CommandPlan<{ status: string; turnId?: string }> {
   const session = requireSession(facts);
   const turn = facts.activeTurn;

@@ -4,6 +4,7 @@ import type { HostExecutionPermits, HostExecutionPermit } from "../workspace/hos
 import { randomUUID } from "node:crypto";
 import { mkdirSync, realpathSync } from "node:fs";
 import { dirname } from "node:path";
+import { setTimeout as waitForTimeout } from "node:timers/promises";
 import type { Bootstrap, SessionEvent, TimelineItem } from "@flyx/mvp-protocol";
 import { HostViews, type HostViewsOptions, type ViewInteractionReader, type ViewResourceResolver } from "../timeline/host-views.js";
 import { ProtocolVersion } from "@flyx/mvp-protocol";
@@ -25,14 +26,16 @@ import type { AdapterEvent, DispatchContext, ProviderAdapter, ProviderId } from 
 import { dispatchContextForTurn } from "../provider/types.js";
 import { GitService, type GitDiff, type GitServiceRunner, type GitStatus } from "../git/git-service.js";
 import { CommandEngine, hashCommandRequest } from "../orchestration/command-engine.js";
-import { decideAcceptTurn, decideApprovalReservation, decideInterrupt } from "../orchestration/decider.js";
+import { decideAcceptTurn, decideApprovalReservation, decideInterrupt, decideSteer } from "../orchestration/decider.js";
+import { settleAbandonedSteers, settleSteer, steerPayload } from "../orchestration/steer-command.js";
 import { ExecutionWorker, type ExecutionWorkerOptions, type OperationIntentHandler } from "../orchestration/execution-worker.js";
 import { ProviderIngestion } from "../orchestration/provider-ingestion.js";
 import { createHostRecovery, type HostRecovery, type HostRecoveryOptions } from "./host-recovery.js";
 import type { NativeHandle, NativeTurnObservation } from "../provider/native-history.js";
 import { RuntimeRegistry } from "../provider/runtime-registry.js";
-import type { CommandRequest, ExecutionIntentRow } from "../orchestration/command-contract.js";
+import type { CommandFacts, CommandRequest, DecisionClock, ExecutionIntentRow } from "../orchestration/command-contract.js";
 import type { HostInteractionHooks, InteractionRpcPort } from "../interaction/host-interactions.js";
+import { InteractionStore } from "../interaction/interaction-store.js";
 import type { ProviderControlOutcome, ProviderOutcome } from "../provider/types.js";
 import { ExecutionStore } from "../storage/execution-store.js";
 import { NativeTerminalReceiptStore } from "../storage/native-receipt-store.js";
@@ -51,6 +54,12 @@ export class OrchestratorError extends Error {
   }
 }
 
+export function assertInterruptTarget(turn: Pick<TurnRow, "id" | "status"> | undefined, turnId: string): void {
+  if (!turn || turn.id !== turnId || (turn.status !== "queued" && turn.status !== "running" && turn.status !== "waiting_approval")) {
+    throw new OrchestratorError("INTERRUPT_TARGET_NOT_ACTIVE", "The selected Turn is no longer interruptible");
+  }
+}
+
 export type SessionEventListener = (event: SessionEvent) => void;
 
 export type StartTurnResponse = {
@@ -64,6 +73,8 @@ export type ControlResponse = {
   turnId?: string;
 };
 
+export type SteerTarget = { turnId: string; prompt: string };
+
 export type OrchestratorOptions = {
   workspace: string;
   checkoutRoot?: string;
@@ -73,7 +84,10 @@ export type OrchestratorOptions = {
   databasePath?: string;
   provider?: ProviderId;
   adapter?: ProviderAdapter;
-  executionHooks?: Pick<ExecutionWorkerOptions, "beforeClaim" | "beforeDispatch" | "afterTerminal" | "stage" | "track">;
+  executionHooks?: Pick<ExecutionWorkerOptions, "beforeDispatch" | "afterTerminal" | "stage" | "track"> & {
+    /** Trusted preparation of the original start intent under its checkout lease. */
+    beforeClaim?(intent: ExecutionIntentRow, lease: WorkspaceLease): Promise<void> | void;
+  };
   revalidateDevice?: (intent: ExecutionIntentRow) => void;
   /** Verified preparer/producer tree exit, independent of business terminal evidence. */
   canReleaseWorkspace?: (context: DispatchContext) => boolean;
@@ -88,6 +102,7 @@ export type OrchestratorOptions = {
   assertWriteReady?: () => void;
   /** Native activation gate only for new Turn acceptance and dispatch. */
   assertNativeReady?: (input?: { authorization?: CompatibilityScenePermit; intent?: ExecutionIntentRow }) => void;
+  assertSteerReady?: (input: SteerTarget & Pick<CommandRequest, "authSubjectId" | "commandId" | "requestHash">) => void;
   nativeScenePolicy?: CompatibilityScenePolicy;
   /**
    * Compatibility fact recorder (design §6.3). The Orchestrator feeds it only
@@ -111,7 +126,7 @@ export type OrchestratorOptions = {
   readViewInteractions?: ViewInteractionReader;
   interactionEvents?: HostInteractionHooks;
   assertViewSessionAccess?: HostViewsOptions["assertSessionAccess"];
-  providerOptions?: { executable?: string; model?: string; environment?: Readonly<Record<string, string>> };
+  providerOptions?: { executable?: string; model?: string; effort?: import("../storage/catalog-store.js").ProviderEffort; turnTimeoutMs?: number; maxTurns?: number; maxBudgetUsd?: number; environment?: Readonly<Record<string, string>> };
   nativeStateRoots?: readonly string[];
   nativeBoundaryFactory?: typeof prepareNativeExecutionBoundary;
   /** Managed Git runner for status/Diff reads; without it those reads stay unavailable. */
@@ -153,7 +168,7 @@ export function bindRecoveryInspectionRecorder(
   };
 }
 
-const MAX_PROMPT_BYTES = 16 * 1024;
+export const MAX_PROMPT_BYTES = 16 * 1024;
 // A just-terminal Turn's post-turn checkpoint (captureAfter) still holds the
 // checkout lease for a bounded window. An immediate follow-up startTurn must
 // wait for that finalization instead of rejecting WORKSPACE_BUSY with no
@@ -217,6 +232,7 @@ export class SessionOrchestrator {
   private readonly nativeReceipts: NativeTerminalReceiptStore | undefined;
   private readonly compatibilityRecorder: CommittedNativeStopRecorder | undefined;
   private readonly checkNativeReady: OrchestratorOptions["assertNativeReady"];
+  private readonly checkSteerReady: OrchestratorOptions["assertSteerReady"];
   private readonly checkWriteReady: OrchestratorOptions["assertWriteReady"];
   private degraded = false;
   private baselinePromise: Promise<void> | undefined;
@@ -226,6 +242,7 @@ export class SessionOrchestrator {
     this.executionPermits = options.executionPermits;
     this.startTurnBusyWaitMs = options.startTurnBusyWaitMs ?? WORKSPACE_BUSY_WAIT_MS;
     this.checkNativeReady = options.assertNativeReady;
+    this.checkSteerReady = options.assertSteerReady;
     this.nativeScenePolicy = options.nativeScenePolicy;
     this.compatibilityRecorder = options.compatibilityRecorder;
     this.checkpointProducerCheck = options.canReleaseAdditionalProducers;
@@ -371,21 +388,10 @@ export class SessionOrchestrator {
     this.worker = new ExecutionWorker(this.execution, this.runtimes, {
       owner: { id: this.hostOwnerId, generation: this.hostOwnerGeneration }, sessionId: this.session.id,
       ...options.executionHooks,
-      beforeClaim: async (intent) => {
-        if (intent.kind !== "start_turn" || !this.executionPermits) return;
-        // Capacity is waited for while the intent is still pending, so a
-        // queued task stays cancellable before dispatch and only turns into
-        // preparation (claimed) once the host can actually run it.
-        this.assertNativeReady({intent});
-        this.preparingAttempts.add(intent.attemptId);
-        const wait = new AbortController(); this.permitWaits.set(intent.attemptId, wait);
-        const permit = await this.executionPermits.acquire(intent.attemptId, { signal: wait.signal });
-        if (this.closed || this.worker.isSealed) { permit.release({ producerStopped: true }); throw new Error("HOST_DRAINING"); }
-        this.taskPermits.set(intent.attemptId, permit);
-        this.assertNativeReady({intent});
-        if (this.activeWorkspaceLease) throw new Error("WORKSPACE_BUSY");
-        this.activeWorkspaceLease = WorkspaceLease.acquire({ workspace: this.checkoutRoot, owner: this.owner, operationId: intent.turnId! });
-        await this.ensureBaseline();
+      beforeClaim: async (intent, revalidate) => {
+        if (intent.kind !== "start_turn") return;
+        if (this.executionPermits) await this.prepareTurnCheckout(intent, this.executionPermits, revalidate, options.executionHooks?.beforeClaim);
+        else if (this.activeWorkspaceLease) await options.executionHooks?.beforeClaim?.(intent, this.activeWorkspaceLease);
       },
       beforeDispatch: async (intent, context) => {
         if (intent.kind === "start_turn") this.assertNativeReady({intent});
@@ -398,7 +404,7 @@ export class SessionOrchestrator {
       track: (kind, run) => this.operations.track(kind, () => options.executionHooks?.track ? options.executionHooks.track(kind, run) : run()),
       revalidateDevice: (intent) => { if (intent.kind === "start_turn") this.assertNativeReady({intent}); this.revalidateIntentDevice(intent); return options.revalidateDevice?.(intent); },
       onDispatch: (intent, context) => {
-        if (intent.turnId) this.dispatchContexts.set(intent.turnId, context);
+        if (intent.turnId && intent.kind !== "steer_turn") this.dispatchContexts.set(intent.turnId, context);
         if (intent.kind === "start_turn") {
           const state = this.store.getTurn(intent.turnId!)?.status === "interrupting" ? "interrupting" : "running";
           this.commit("turn.started", { turnId: intent.turnId }, { activityState: state, turnId: intent.turnId!, turnStatus: state });
@@ -408,14 +414,17 @@ export class SessionOrchestrator {
       onControlResult: (intent, outcome) => this.settleControl(intent, outcome),
       drainIngestion: () => this.ingestion.drain(),
       failed: (error, intent) => {
-        if (this.closed || !this.store.db.open) return;
+        if (this.closed || !this.store.db.open || intent?.kind === "steer_turn") return;
         if (intent?.dispatchContext && intent.turnId && ["completed", "failed", "cancelled"].includes(this.store.getTurn(intent.turnId)?.status ?? "")) {
           this.markExecutionBlocked(intent, "after_terminal_operation_unverified");
           options.onExecutionBlocked?.(intent, "after_terminal_operation_unverified");
         }
         const failureCode = error && typeof error === "object" && "code" in error && typeof error.code === "string" ? error.code : error instanceof Error ? error.message : "";
-        if (error instanceof Error && !/^(DEVICE_|SCOPE_|PRE_DISPATCH_|DISPATCH_|ACTIVATION_|WORKSPACE_BUSY|HOST_EXECUTION_PERMIT|CHECKPOINT_BEFORE_UNAVAILABLE)/.test(failureCode)) this.degraded = true;
+        if (error instanceof Error && !/^(DEVICE_|SCOPE_|PRE_DISPATCH_|DISPATCH_|ACTIVATION_|WORKSPACE_BUSY|HOST_EXECUTION_PERMIT|CHECKPOINT_BEFORE_UNAVAILABLE|HOST_RECOVERY_REQUIRED|OWNER_RECOVERY_REQUIRED|OWNER_MAINTENANCE_BUSY|HOST_OWNER_UNKNOWN)/.test(failureCode)) this.degraded = true;
       },
+    });
+    this.worker.registerControl("steer_turn", (intent, context) => this.dispatchSteer(intent, context), (intent, outcome) => {
+      for (const event of settleSteer(this.store, intent, outcome)) this.notify(event);
     });
     this.lifecycle = new HostLifecycle({
       stopAdmission: () => { this.closed = true; for (const wait of this.permitWaits.values()) wait.abort(); this.worker.stopAdmission(); },
@@ -445,6 +454,7 @@ export class SessionOrchestrator {
     }
     if (this.recoverOnStart) {
       // Native dispatch phases decide recovery before any pending intent can run.
+      settleAbandonedSteers(this.store, { id: this.hostOwnerId, generation: this.hostOwnerGeneration });
       this.worker.start();
       const legacy = this.store.getActiveTurn(this.session.id);
       if (legacy && this.execution.list({ sessionId: this.session.id }).every((intent) => intent.turnId !== legacy.id)) this.store.recoverActiveTurns({ sessionId: this.session.id, legacyOnly: true });
@@ -548,6 +558,7 @@ export class SessionOrchestrator {
     if (this.callbacksSealed) return;
     this.callbacksSealed = true;
     this.closed = true;
+    for (const wait of this.permitWaits.values()) wait.abort();
     this.listeners.clear();
     this.dispatchContexts.clear();
     let failure: unknown;
@@ -591,13 +602,15 @@ export class SessionOrchestrator {
     return assessment;
   }
   private async stopProducers(deadlineMs: number): Promise<{ stopped: boolean }> {
-    const active = this.store.getActiveTurn(this.session.id) !== undefined || this.runtimes.isBusy(this.runtimeId);
+    const producerDeadline = Math.min(deadlineMs, PRODUCER_STOP_DEADLINE_MS);
+    const turn = this.store.getActiveTurn(this.session.id);
+    const active = (turn !== undefined && turn.status !== "queued") || this.runtimes.isBusy(this.runtimeId);
     if (active) void this.worker.track("control", async () => { await this.adapter.interrupt("host_shutdown"); }).catch(() => {});
     const adapterStopping = this.worker.track("control", async () => {
-      if (this.adapter.closeAndWait) return this.adapter.closeAndWait(deadlineMs);
+      if (this.adapter.closeAndWait) return this.adapter.closeAndWait(producerDeadline);
       this.adapter.close?.(); return { stopped: !active, treeStopped: !active, records: [] };
     });
-    const managedStopping = this.nativeRuntime?.closeAndWait(deadlineMs);
+    const managedStopping = this.nativeRuntime?.closeAndWait(producerDeadline);
     const [adapter, managed] = await Promise.all([adapterStopping, managedStopping]);
     this.producerStop = { stopped: adapter.stopped && (managed?.stopped ?? true), treeStopped: adapter.treeStopped && (managed?.treeStopped ?? true), records: managed?.records ?? adapter.records };
     return { stopped: this.producerStop.stopped };
@@ -712,7 +725,7 @@ export class SessionOrchestrator {
     return this.adapter.status();
   }
 
-  startTurn(authSubjectId: string, commandId: string, prompt: string, targetRequest?: CommandRequest): Promise<StartTurnResponse> {
+  startTurn(authSubjectId: string, commandId: string, prompt: string, targetRequest?: CommandRequest, beforeCommit?: () => void): Promise<StartTurnResponse> {
     return this.enqueueCommand(async () => {
       if (!commandId) throw new OrchestratorError("COMMAND_ID_REQUIRED", "Every write command needs commandId");
       if (Buffer.byteLength(prompt, "utf8") > MAX_PROMPT_BYTES) {
@@ -745,13 +758,22 @@ export class SessionOrchestrator {
         if (this.activeWorkspaceLease || this.preparingAttempts.size) throw new OrchestratorError("WORKSPACE_BUSY", "Checkout ownership remains retained", true);
       }
       const leaseOperationId = randomUUID();
+      const decide = (facts: CommandFacts, clock: DecisionClock) => {
+        this.assertWritable();
+        this.assertNativeReady(authorization ? { authorization } : undefined);
+        this.worker.assertAdmission("start_turn");
+        this.recovery.assertAdmission();
+        const result = beforeCommit?.() as unknown;
+        if (result && typeof (result as { then?: unknown }).then === "function") {
+          void Promise.resolve(result).catch(() => undefined);
+          throw new Error("TURN_ADMISSION_MUST_BE_SYNCHRONOUS");
+        }
+        const plan = decideAcceptTurn(facts, request, { prompt, turnId: leaseOperationId }, clock);
+        if (authorization) this.nativeScenePolicy!.assertAcceptInCommit(authorization, { request, plan });
+        return plan;
+      };
       if (this.executionPermits) {
-        return this.commandEngine.commitRequest(request, (facts, clock) => {
-          this.assertWritable(); this.assertNativeReady(authorization ? {authorization} : undefined); this.worker.assertAdmission("start_turn"); this.recovery.assertAdmission();
-          const plan=decideAcceptTurn(facts, request, { prompt, turnId: leaseOperationId }, clock);
-          if(authorization)this.nativeScenePolicy!.assertAcceptInCommit(authorization,{request,plan});
-          return plan;
-        }).result;
+        return this.commandEngine.commitRequest(request, decide).result;
       }
       let lease: WorkspaceLease;
       try { lease = WorkspaceLease.acquire({ workspace: this.checkoutRoot, owner: this.owner, operationId: leaseOperationId }); }
@@ -759,13 +781,7 @@ export class SessionOrchestrator {
       this.activeWorkspaceLease = lease;
       try {
         await this.ensureBaseline();
-        const accepted = this.commandEngine.commitRequest(request, (facts, clock) => {
-          this.assertWritable(); this.assertNativeReady(authorization ? {authorization} : undefined); this.worker.assertAdmission("start_turn");
-          this.recovery.assertAdmission();
-          const plan=decideAcceptTurn(facts, request, { prompt, turnId: leaseOperationId }, clock);
-          if(authorization)this.nativeScenePolicy!.assertAcceptInCommit(authorization,{request,plan});
-          return plan;
-        });
+        const accepted = this.commandEngine.commitRequest(request, decide);
         if (accepted.reused) { lease.release(); this.activeWorkspaceLease = undefined; return accepted.result; }
         return accepted.result;
       } catch (error) {
@@ -776,10 +792,48 @@ export class SessionOrchestrator {
     });
   }
 
-  interrupt(authSubjectId: string, commandId: string, targetRequest?: CommandRequest): Promise<ControlResponse> {
+  private async prepareTurnCheckout(intent: ExecutionIntentRow, permits: HostExecutionPermits, revalidate: () => void,
+    prepare: NonNullable<OrchestratorOptions["executionHooks"]>["beforeClaim"]): Promise<void> {
+    if (!intent.turnId) throw new Error("DISPATCH_CONTEXT_MISSING");
+    const wait = new AbortController();
+    this.permitWaits.set(intent.attemptId, wait);
+    this.preparingAttempts.add(intent.attemptId);
+    for (;;) {
+      const permit = await permits.acquire(intent.attemptId, { signal: wait.signal });
+      let lease: WorkspaceLease | undefined;
+      try {
+        if (this.closed || this.worker.isSealed) throw new Error("HOST_DRAINING");
+        if (wait.signal.aborted || this.execution.get(intent.id)?.state !== "pending") return;
+        revalidate();
+        if (!this.activeWorkspaceLease) {
+          lease = WorkspaceLease.tryAcquireForTurn({ workspace: this.checkoutRoot, owner: this.owner, operationId: intent.turnId });
+        }
+        if (lease) {
+          this.activeWorkspaceLease = lease;
+          this.taskPermits.set(intent.attemptId, permit);
+          await prepare?.(intent, lease);
+          if (this.closed || this.worker.isSealed) throw new Error("HOST_DRAINING");
+          if (!wait.signal.aborted && this.execution.get(intent.id)?.state === "pending") await this.ensureBaseline();
+          return;
+        }
+      } finally {
+        // Waiting on a live checkout leaves capacity available for a different checkout.
+        if (!lease) permit.release({ producerStopped: true });
+      }
+      try { await waitForTimeout(WORKSPACE_BUSY_POLL_MS, undefined, { signal: wait.signal, ref: false }); }
+      catch (error) {
+        if (!wait.signal.aborted) throw error;
+        if (this.closed || this.worker.isSealed) throw new Error("HOST_DRAINING");
+        return;
+      }
+    }
+  }
+
+  interrupt(authSubjectId: string, commandId: string, targetRequest?: CommandRequest, targetTurnId?: string): Promise<ControlResponse> {
     return this.enqueueCommand(async () => {
-      const request = this.commandRequest(authSubjectId, commandId, "session.interrupt", {}, targetRequest);
+      const request = this.commandRequest(authSubjectId, commandId, "session.interrupt", targetTurnId === undefined ? {} : { turnId: targetTurnId }, targetRequest);
       const result = this.commandEngine.commitRequest(request, (facts, clock) => {
+        if (targetTurnId !== undefined) assertInterruptTarget(facts.activeTurn, targetTurnId);
         this.assertWritable(); this.recovery.assertAdmission(); this.worker.assertAdmission("control");
         return decideInterrupt(facts, request, clock);
       }).result;
@@ -788,6 +842,68 @@ export class SessionOrchestrator {
       }
       return result;
     });
+  }
+
+  canSteerTurn(turnId: string): boolean {
+    try { this.steeringContext(turnId); return true; }
+    catch { return false; }
+  }
+
+  steerTurn(authSubjectId: string, commandId: string, input: SteerTarget, targetRequest: CommandRequest): Promise<ControlResponse> {
+    return this.enqueueCommand(async () => {
+      const request = this.commandRequest(authSubjectId, commandId, "session.steerTurn", input, targetRequest);
+      return this.commandEngine.commitRequest(request, (facts, clock) => {
+        this.assertWritable();
+        this.recovery.assertAdmission();
+        this.worker.assertAdmission("control");
+        if (Buffer.byteLength(input.prompt) > MAX_PROMPT_BYTES || !input.prompt.trim()) throw new Error("PROMPT_INVALID");
+        this.assertSteerReady({ ...input, authSubjectId, commandId, requestHash: request.requestHash });
+        const { turn } = this.steeringContext(input.turnId);
+        return decideSteer(facts, request, { ...input, nativeTurnId: turn.nativeTurnId, nativeSessionId: turn.providerSessionId }, clock);
+      }).result;
+    });
+  }
+
+  private assertSteerReady(input: Parameters<NonNullable<OrchestratorOptions["assertSteerReady"]>>[0]): void {
+    if (!this.checkSteerReady) throw new Error("TURN_STEER_UNAVAILABLE");
+    const result = this.checkSteerReady(input) as unknown;
+    if (result && typeof (result as { then?: unknown }).then === "function") {
+      void Promise.resolve(result).catch(() => undefined);
+      throw new Error("STEER_READINESS_MUST_BE_SYNCHRONOUS");
+    }
+  }
+
+  private steeringContext(turnId: string) {
+    const snapshot = this.store.getSnapshot(this.session.id);
+    const turn = snapshot?.activeTurn;
+    if (!turn || turn.id !== turnId || turn.status !== "running" || snapshot.session.activityState !== "running")
+      throw new Error("STEER_TARGET_NOT_ACTIVE");
+    const context = this.dispatchContexts.get(turnId);
+    if (!this.checkSteerReady || this.closed || this.degraded || this.lifecycle.readiness !== "ready"
+      || this.adapter.provider !== "codex" || typeof this.adapter.steerTurn !== "function"
+      || !context || !this.runtimes.matches(context) || !turn.attemptId || turn.attemptId !== context.attemptId
+      || turn.generation !== context.runtimeGeneration || !turn.nativeTurnId || !turn.providerSessionId
+      || snapshot.session.recoveryState === "blocked" || snapshot.pendingApprovals.length
+      || new InteractionStore(this.store.db).matchingOpen(this.session.id, { turnId }, 1).length)
+      throw new Error("TURN_STEER_UNAVAILABLE");
+    return { context, turn: { ...turn, nativeTurnId: turn.nativeTurnId, providerSessionId: turn.providerSessionId } };
+  }
+
+  private dispatchSteer(intent: ExecutionIntentRow, context: DispatchContext): Promise<ProviderControlOutcome> {
+    const input = steerPayload(intent);
+    try {
+      this.recovery.assertAdmission();
+      this.assertSteerReady({ ...input, authSubjectId: intent.authSubjectId, commandId: intent.commandId, requestHash: intent.requestHash });
+      const current = this.steeringContext(input.turnId);
+      if (!sameDispatchContext(current.context, context)
+        || current.turn.nativeTurnId !== input.nativeTurnId || current.turn.providerSessionId !== input.nativeSessionId)
+        throw new Error("STEER_TARGET_NOT_ACTIVE");
+    } catch (error) {
+      const code = error && typeof error === "object" && "code" in error && typeof error.code === "string"
+        ? error.code : error instanceof Error ? error.message : "TURN_STEER_UNAVAILABLE";
+      return Promise.resolve({ status: "not_dispatched", evidence: { kind: "not-dispatched" }, error: code });
+    }
+    return this.runtimes.steerTurn(context, input.prompt);
   }
 
   respondApproval(authSubjectId: string, commandId: string, approvalId: string, action: "allow_once" | "deny", targetRequest?: CommandRequest): Promise<ControlResponse> {
@@ -1186,12 +1302,14 @@ export class SessionOrchestrator {
             result: event.result,
             costUsd: event.costUsd,
             numTurns: event.numTurns,
+            ...(event.usage ? { usage: event.usage } : {}),
           }) ? { commandReceipt: this.receiptUpdateForTurn(resolvedTurnId, "completed", {
             turnId: resolvedTurnId,
             status: "completed",
             result: event.result,
             costUsd: event.costUsd,
             numTurns: event.numTurns,
+            ...(event.usage ? { usage: event.usage } : {}),
           }) } : {}),
           ...(controlReceipts.length ? { commandReceipts: controlReceipts } : {}),
           timeline: { itemId: `result-${resolvedTurnId}`, kind: "system", status: "completed", content: { message: event.result, costUsd: event.costUsd, numTurns: event.numTurns } },
@@ -1209,11 +1327,13 @@ export class SessionOrchestrator {
             status: "failed",
             error: event.errors.join("; ") || event.subtype,
             subtype: event.subtype,
+            ...(event.usage ? { usage: event.usage } : {}),
           }) ? { commandReceipt: this.receiptUpdateForTurn(resolvedTurnId, "failed", {
             turnId: resolvedTurnId,
             status: "failed",
             error: event.errors.join("; ") || event.subtype,
             subtype: event.subtype,
+            ...(event.usage ? { usage: event.usage } : {}),
           }) } : {}),
           ...(controlReceipts.length ? { commandReceipts: controlReceipts } : {}),
           timeline: { itemId: `error-${resolvedTurnId}`, kind: "error", status: "failed", content: { errors: event.errors, subtype: event.subtype } },
@@ -1226,8 +1346,8 @@ export class SessionOrchestrator {
           activityState: "idle",
           turnId: resolvedTurnId,
           turnStatus: "cancelled",
-          ...(this.receiptUpdateForTurn(resolvedTurnId, "cancelled", { turnId: resolvedTurnId, status: "cancelled", reason: event.reason })
-            ? { commandReceipt: this.receiptUpdateForTurn(resolvedTurnId, "cancelled", { turnId: resolvedTurnId, status: "cancelled", reason: event.reason }) }
+          ...(this.receiptUpdateForTurn(resolvedTurnId, "cancelled", { turnId: resolvedTurnId, status: "cancelled", reason: event.reason, ...(event.usage ? { usage: event.usage } : {}) })
+            ? { commandReceipt: this.receiptUpdateForTurn(resolvedTurnId, "cancelled", { turnId: resolvedTurnId, status: "cancelled", reason: event.reason, ...(event.usage ? { usage: event.usage } : {}) }) }
             : {}),
           ...(controlReceipts.length ? { commandReceipts: controlReceipts } : {}),
           timeline: { itemId: `result-${resolvedTurnId}`, kind: "system", status: "cancelled", content: { message: "Turn cancelled", reason: event.reason } },

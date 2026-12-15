@@ -81,7 +81,7 @@ describe("managed launch order ledger", () => {
   });
   it("prefers a stop proof's own launch digest when it carries one", async () => {
     const f = await fixture();
-    f.log.record({ ...stoppedRecord, stopProof: { kind: "managed-group-stop" as const, sourceId: "supervisor", identityDigest: processIdentityDigest(identity),
+    f.log.record({ ...stoppedRecord, stopProof: { kind: "managed-group-stop", version: 1, sourceId: "supervisor", identityDigest: processIdentityDigest(identity),
       contractId: MACOS_MANAGED_STOP_CONTRACT, launchDigest: hex("9"), processGroup: identity.pid, rootExitObserved: true, groupAbsent: true, observedAt: "2026-01-01T00:00:01.000Z" } });
     const record = f.log.read().records[0]!;
     expect(record.stop).toMatchObject({ kind: "managed-group-stop", contractId: MACOS_MANAGED_STOP_CONTRACT, launchDigest: hex("9") });

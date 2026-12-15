@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SessionNativeHandleSchema } from "@flyx/mvp-protocol";
 import type { HostCatalog } from "../catalog/host-catalog.js";
@@ -45,7 +46,7 @@ async function fixture(input: FixtureInput = {}) {
   } }); cleanups.push(() => views.close());
   const production = createProductionNativeRevert({
     store, owner, catalog: { catalog, registry } as Pick<HostCatalog, "catalog" | "registry">, views,
-    manifestSource: { verifiedManifestForInstance: vi.fn((provider: string, providerInstanceId: string, sessionId?: string) => (provider === "codex" && providerInstanceId === "provider-1" && sessionId ? input.manifest : undefined)) },
+    manifestSource: { verifiedManifestForInstance: vi.fn((provider: string, providerInstanceId: string) => (provider === "codex" && providerInstanceId === "provider-1" ? input.manifest : undefined)) },
   });
   if (input.register === false) return { root, owner, store, catalog, registry, views, production, manifestSource: undefined as never, session: undefined as never, nativeHandle: undefined as never };
   store.createDevice({ id: "device-1", hostId: "host-1", platform: "test", credentialKind: "browser-session", credentialRevision: 1, scopes: ["session:read", "session:write"], createdAt: new Date().toISOString() });
@@ -75,6 +76,8 @@ describe("production native revert composition (R6 L1)", { timeout: 20_000 }, ()
     const unverified = await fixture({ verified: false, manifest });
     expect(await unverified.production!.ports.verifiedNativeCapabilities!(unverified.session.sessionId)).toEqual([]);
     const unmanifested = await fixture({ verified: true });
+    assert.ok(unmanifested.second);
+    expect(unmanifested.production!.ports.canOfferNativeRevert!()).toBe(false);
     expect(await unmanifested.production!.ports.verifiedNativeCapabilities!(unmanifested.session.sessionId)).toEqual([]);
     expect(await unmanifested.production!.ports.verifiedNativeCapabilities!(unmanifested.second.sessionId)).toEqual([]);
     const stale = await fixture({ verified: true, manifest: staleManifest });
@@ -84,6 +87,9 @@ describe("production native revert composition (R6 L1)", { timeout: 20_000 }, ()
 
   it("derives the rewind capability only from the trusted manifest for the exact session", async () => {
     const f = await fixture({ verified: true, manifest });
+    assert.ok(f.second);
+    expect(f.production!.ports.canOfferNativeRevert!()).toBe(true);
+    expect(await f.production!.ports.verifiedNativeCapabilities!(f.second.sessionId)).toEqual([]);
     expect(await f.production!.ports.verifiedNativeCapabilities!(f.session.sessionId)).toEqual([
       { kind: "conversation-rewind", evidenceId: "evidence-1", driverVersion: NATIVE_REVERT_DRIVER_VERSION, verifiedVersion: "fixture-native-v1" },
     ]);
@@ -98,6 +104,7 @@ describe("production native revert composition (R6 L1)", { timeout: 20_000 }, ()
     f.store.db.prepare("UPDATE sessions SET recovery_state='blocked' WHERE id=?").run(f.session.sessionId);
     expect((await f.production!.ports.proveQuiescence(operation)).proven).toBe(true);
     f.store.db.prepare("UPDATE sessions SET recovery_state='idle' WHERE id=?").run(f.session.sessionId);
+    assert.ok(f.insertProcess);
     f.insertProcess("process-running", "running", 4321);
     expect((await f.production!.ports.proveQuiescence(operation)).proven).toBe(false);
     f.store.db.prepare("UPDATE managed_processes SET state='stopped' WHERE id=?").run("process-running");
@@ -108,8 +115,12 @@ describe("production native revert composition (R6 L1)", { timeout: 20_000 }, ()
 
   it("refuses lease acquisition and dispatch context without a loaded Session runtime", async () => {
     const f = await fixture({ verified: true, manifest });
-    await expect(f.production!.ports.acquire({ sessionId: f.session.sessionId, actorId: "device-1", workspaceId: "workspace-1", previousLease: { leaseId: "old", generation: 1 } })).rejects.toThrow("CHECKPOINT_RUNTIME_UNAVAILABLE");
-    expect(() => f.production!.ports.dispatchContextFor(f.checkpointContext() as never, "op-2", "attempt-2")).toThrow("CHECKPOINT_RUNTIME_UNAVAILABLE");
+    const { dispatchContextFor, acquire } = f.production!.ports;
+    assert.ok(dispatchContextFor);
+    assert.ok(f.checkpointContext);
+    const context = f.checkpointContext();
+    await expect(acquire({ sessionId: f.session.sessionId, actorId: "device-1", workspaceId: "workspace-1", previousLease: { workspaceId: "workspace-1", leaseId: "old", generation: 1 } })).rejects.toThrow("CHECKPOINT_RUNTIME_UNAVAILABLE");
+    expect(() => dispatchContextFor(context as never, "op-2", "attempt-2")).toThrow("CHECKPOINT_RUNTIME_UNAVAILABLE");
     expect(f.registry.loaded(f.session.sessionId)).toBeUndefined();
   });
 
@@ -117,7 +128,7 @@ describe("production native revert composition (R6 L1)", { timeout: 20_000 }, ()
     const f = await fixture({ verified: true, manifest });
     expect(f.production!.ports.native).toBeUndefined();
     const journal = { claim: vi.fn(), get: vi.fn(async () => undefined), record: vi.fn() };
-    const driver = f.production!.ports.nativeFactory!(journal as never);
+    const driver = f.production!.ports.nativeFactory!(journal as never, { contextFor: vi.fn(), assertDispatch: vi.fn() });
     expect(typeof driver.prepare).toBe("function");
     expect(typeof driver.apply).toBe("function");
     expect(typeof driver.query).toBe("function");
@@ -125,6 +136,7 @@ describe("production native revert composition (R6 L1)", { timeout: 20_000 }, ()
 
   it("never captures a native anchor without the trusted manifest", async () => {
     const f = await fixture({ verified: true });
+    assert.ok(f.checkpointContext);
     expect(await f.production!.captureNativeAnchor(f.checkpointContext({ turnId: "turn-1", attemptId: "attempt-1" }) as never, "before")).toBeUndefined();
   });
 

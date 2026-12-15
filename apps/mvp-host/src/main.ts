@@ -4,14 +4,16 @@ import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import type { ProviderId } from "@flyx/mvp-protocol";
 import QRCode from "qrcode";
+import { readAttentionPushConfig } from "./attention/push-config.js";
 import { DeviceRegistry } from "./auth/device-registry.js";
 import { parseConnectivityConfig, resolveConnectivityConfig } from "./connectivity/config.js";
 import { createPairingConfirmation, parseHostCommand, type HostCommand } from "./connectivity/terminal.js";
 import { getHostIdentityMirror, loadOrCreateHostIdentity, publicHostIdentity, rotateHostIdentity, type HostIdentityFileV1 } from "./identity/host-identity.js";
 import type { HostServer } from "./server.js";
 import { createHostApplication } from "./host-application.js";
+import { readRouterConfig } from "./automation/config.js";
 import { readHostCatalogBootstrap, storedCatalogConfiguration } from "./catalog/local-host-configuration.js";
-import { runOfflineRecovery } from "./connectivity/recovery-cli.js";
+import { runOfflineOwnerReclaim, runOfflineRecovery } from "./connectivity/recovery-cli.js";
 import { HOST_OPERATIONS_CLI_USAGE, runHostOperationsCommand } from "./connectivity/operations-cli.js";
 import { verifyOfflineHostQuiescence } from "./connectivity/offline-quiescence.js";
 import { CATALOG_IMPORT_CLI_USAGE, runCatalogImportCli } from "./catalog/catalog-import-cli.js";
@@ -95,6 +97,7 @@ async function main(): Promise<void> {
     console.log(`Operations: ${HOST_OPERATIONS_CLI_USAGE}`);
     console.log(`Catalog: ${CATALOG_IMPORT_CLI_USAGE}`);
     console.log(`Activation: ${ACTIVATION_CLI_USAGE}`);
+    console.log("Owner: owner reclaim verifies an exited Host and a settled execution journal before releasing its offline ownership.");
     console.log("Restore external check: restore inspect-state <backupDirectory> <commandId> | restore confirm-state <backupDirectory> <operationId> <evidenceId> <revision>");
     console.log("Recovery: recovery inspect <sessionId> <turnId> [--attempt <attemptId>] [--upgrade-metadata]");
     console.log("Recovery write: recovery reconcile|acknowledge <sessionId> <turnId> <evidenceId> <recoveryRevision> <commandId> [--attempt <attemptId>] [--acknowledge-unknown]");
@@ -169,6 +172,10 @@ async function main(): Promise<void> {
     console.log(JSON.stringify(await runOfflineRecovery(command, { databasePath, identityDirectory }), null, 2));
     return;
   }
+  if (command.kind === "owner-reclaim") {
+    console.log(JSON.stringify(runOfflineOwnerReclaim({ databasePath, identityDirectory })));
+    return;
+  }
   if (command.kind !== "start") {
     // Read-only commands never migrate, initialize identity or recover leases.
     // Revocation is the sole live local write, through an existing schema and
@@ -198,6 +205,7 @@ async function main(): Promise<void> {
 
   const workspace = resolve(process.env.FLYX_WORKSPACE ?? resolve(process.cwd(), "packages/claude-fixtures"));
   const provider = parseProvider(process.env.FLYX_PROVIDER);
+  const attentionPush = await readAttentionPushConfig();
 
   // Acquisition precedes schema, identity, recovery and provider preflight.
   const owner = HostOwnerLock.acquire({ databasePath, identityDirectory });
@@ -225,7 +233,9 @@ async function main(): Promise<void> {
       worktreesRoot: resolve(process.env.FLYX_WORKTREES_ROOT ?? join(homedir(), ".flyx-worktrees")),
       ...(isolatedCompatibility ? { compatibility: isolatedCompatibility } : {}) });
     pairingConfirmation = createPairingConfirmation();
-    application = await createHostApplication({ store, owner, identity, ...bootstrap, snapshotLane, ...(execution ? { execution } : {}),
+    const router = readRouterConfig(process.env.FLYX_ROUTER_CONFIG);
+    application = await createHostApplication({ store, owner, identity, ...bootstrap, snapshotLane, ...(execution ? { execution } : {}), ...(router ? { router } : {}),
+      ...(attentionPush ? { attentionPush } : {}),
       compatibilityEvidencePath: compatibilityEvidencePathFor(owner.databasePath),
       compatibilityEndorsementPath: compatibilityEndorsementPathFor(owner.databasePath),
       server: { pairingConfirmation, connectivity, ...(process.env.FLYX_WEB_ROOT ? { webRoot: process.env.FLYX_WEB_ROOT } : {}) },

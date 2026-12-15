@@ -120,6 +120,28 @@ export class RuntimeRegistry {
     const runtime = this.runtimes.get(context.runtimeId);
     if (runtime && (!runtime.context || sameDispatchContext(runtime.context, context))) { runtime.context ??= context; runtime.unknown = true; }
   }
+  async steerTurn(context: DispatchContext, prompt: string): Promise<ProviderControlOutcome> {
+    const runtime = this.runtimes.get(context.runtimeId);
+    if (!runtime || !sameDispatchContext(runtime.context, context)) {
+      return { status: "not_dispatched", evidence: { kind: "not-dispatched" }, error: "STEER_TARGET_UNAVAILABLE" };
+    }
+    const terminal = runtime.terminal?.terminalEvidence;
+    if (terminal?.kind === "native-terminal") {
+      return { status: "already_terminal", evidence: terminal, error: "STEER_TURN_ENDED" };
+    }
+    if (runtime.terminal || runtime.unknown || runtime.retained) {
+      return { status: "not_dispatched", evidence: { kind: "not-dispatched" }, error: "STEER_TARGET_UNAVAILABLE" };
+    }
+    if (!runtime.adapter.steerTurn) {
+      return { status: "not_dispatched", evidence: { kind: "not-dispatched" }, error: "STEER_UNSUPPORTED" };
+    }
+    try {
+      return await runtime.adapter.steerTurn(context, prompt);
+    } catch {
+      // Uncertainty belongs to this command. The original Turn can still report its outcome.
+      return { status: "outcome_unknown", evidence: { kind: "unknown", reason: "STEER_OUTCOME_UNKNOWN" } };
+    }
+  }
   async control(context: DispatchContext, command: { kind: "interrupt_turn"; reason: string } | { kind: "respond_approval"; approvalId: string; action: "allow_once" | "deny" }): Promise<ProviderControlOutcome> {
     const runtime = this.runtimes.get(context.runtimeId);
     if (!runtime || !sameDispatchContext(runtime.context, context)) return { status: "not_dispatched", evidence: { kind: "not-dispatched" }, error: "RUNTIME_BINDING_UNAVAILABLE" };

@@ -2,7 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { AttentionListResponse, AttentionRoute } from "@flyx/mvp-protocol";
+import { AttentionActionableListCapability, AttentionCapability, type AttentionListResponse, type AttentionRoute } from "@flyx/mvp-protocol";
 import { DeviceRegistry } from "../auth/device-registry.js";
 import { InteractionService } from "../interaction/interaction-service.js";
 import { parseClaudeQuestions } from "../interaction/native-question-codec.js";
@@ -12,6 +12,7 @@ import { CommandEngine } from "../orchestration/command-engine.js";
 import { RecoveryService } from "../session/recovery-service.js";
 import { RecoveryStore } from "../storage/recovery-store.js";
 import { openOwned } from "../storage/open-store.js";
+import { SUPPORTED_SCHEMA_VERSION } from "../storage/migrations/schema-version.js";
 import type { SqliteStore } from "../storage/db.js";
 import type { DispatchContext } from "../provider/types.js";
 import { attentionRpc, createHostAttentionBindings, type HostAttention, type HostAttentionOptions } from "./host-attention.js";
@@ -47,8 +48,11 @@ async function fixture(overrides: Partial<HostAttentionOptions> = {}) {
     assertDeliveryReady: () => {}, trackDelivery, push: { enabled: true, projectId, fetch }, now: () => new Date(date), pollMs: 60000, ...overrides };
   const host = createHostAttentionBindings(options); hosts.push(host);
   async function start() { host.start(); await host.flush(); }
+  function registerPush() {
+    return attentionRpc(host, context, "attention.registerPush", { platform: "expo", tokenType: "expo", token: "ExpoPushToken[private-token]", projectId });
+  }
   async function enable() {
-    await attentionRpc(host, context, "attention.registerPush", { platform: "expo", tokenType: "expo", token: "ExpoPushToken[private-token]", projectId });
+    await registerPush();
     await attentionRpc(host, context, "attention.setPreferences", { mode: "all", pushEnabled: true, expectedRevision: 0 });
   }
   function question(id = "question") {
@@ -61,7 +65,7 @@ async function fixture(overrides: Partial<HostAttentionOptions> = {}) {
   }
   function rows() { return store.db.prepare("SELECT * FROM attention_deliveries ORDER BY id").all() as Array<{ id: string; attention_id: string; state: string; attempts: number }>; }
   function facts() { return store.db.prepare("SELECT * FROM attention_facts ORDER BY ordinal").all() as Array<{ id: string; kind: string; version: number; source_event_id: string; source_commit_id: string; superseded_at: string | null }>; }
-  return { root, databasePath, coordinationDirectory, owner, store, session, registry, device, context, engine, accepted, nativeContext, interaction, fetch, acl, options, host, start, enable, question, complete, rows, facts, trackDelivery };
+  return { root, databasePath, coordinationDirectory, owner, store, session, registry, device, context, engine, accepted, nativeContext, interaction, fetch, acl, options, host, start, registerPush, enable, question, complete, rows, facts, trackDelivery };
 }
 function gate(store: SqliteStore, value = '"ready"') { store.db.prepare("INSERT INTO host_state(key,value_json,updated_at) VALUES('restore_readiness',?,?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json").run(value, date); }
 function hold() { let release!: () => void; let enter!: () => void; const barrier = new Promise<void>((resolve) => { release = resolve; }); const entered = new Promise<void>((resolve) => { enter = resolve; }); return { barrier, release, enter, entered }; }
@@ -75,11 +79,12 @@ describe("owned Host attention binding", () => {
     expect(f.store.db.prepare("SELECT name,sql FROM sqlite_master ORDER BY name").all()).toEqual(schema);
     expect(() => createHostAttentionBindings({ ...f.options, owner: { ...f.owner } })).toThrow("verified Host owner");
     expect(() => createHostAttentionBindings({ ...f.options, hostId: "client-host" })).toThrow("ATTENTION_HOST_BINDING_INVALID");
-    f.store.db.prepare("DELETE FROM schema_migrations WHERE version IN (10,11,12)").run();
+    f.store.db.prepare("DELETE FROM schema_migrations WHERE version >= 10").run();
     expect(() => createHostAttentionBindings(f.options)).toThrow("ATTENTION_SCHEMA_NOT_READY");
     f.store.db.prepare("INSERT INTO schema_migrations(version,applied_at) VALUES(10,?)").run(date);
     f.store.db.prepare("INSERT INTO schema_migrations(version,applied_at) VALUES(11,?)").run(date);
     f.store.db.prepare("INSERT INTO schema_migrations(version,applied_at) VALUES(12,?)").run(date);
+    f.store.db.prepare("INSERT INTO schema_migrations(version,applied_at) VALUES(13,?)").run(date);
     f.store.db.exec("DROP INDEX attention_one_active_push");
     expect(() => createHostAttentionBindings(f.options)).toThrow(/schema/i);
     expect(f.store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='attention_one_active_push'").get()).toBeUndefined();
@@ -131,11 +136,77 @@ describe("owned Host attention binding", () => {
   });
   it("keeps unconfigured push unavailable without fetching or allowing client-selected projects", async () => {
     const f = await fixture({ push: { enabled: false, projectId } }); await f.start(); f.complete(); await f.host.flush();
-    expect(f.host.capabilities()).toEqual(["attention-v1"]); expect((await list(f)).unavailable).toBe(true); expect(f.fetch).not.toHaveBeenCalled();
+    expect(f.host.capabilities()).toEqual([AttentionCapability, AttentionActionableListCapability]); expect((await list(f)).unavailable).toBe(true); expect(f.fetch).not.toHaveBeenCalled();
     await expect(f.enable()).rejects.toThrow("PUSH_SINK_UNAVAILABLE");
     const configured = await fixture(); await configured.start();
     await expect(attentionRpc(configured.host, configured.context, "attention.registerPush", { platform: "expo", tokenType: "expo", token: "ExpoPushToken[x]", projectId: "12c52f5d-f3a0-402a-bfba-872cb81e8f1e" })).rejects.toThrow("PUSH_PROJECT_MISMATCH");
     expect(configured.store.db.prepare("SELECT COUNT(*) AS n FROM attention_push_subscriptions").get()).toEqual({ n: 0 });
+  });
+  it("finds the pending original Interaction behind expired and completed history", async () => {
+    const f = await fixture();
+    await f.start();
+    f.question();
+    const original = f.facts()[0]!;
+    const cloneFact = f.store.db.prepare(`
+      INSERT INTO attention_facts(ordinal,id,host_id,session_id,turn_id,interaction_id,version,kind,
+        source_event_id,source_commit_id,source_sequence,created_at,expires_at,superseded_at)
+      SELECT ?,?,host_id,session_id,turn_id,interaction_id,?,?,
+        source_event_id,source_commit_id,source_sequence,created_at,?,?
+      FROM attention_facts WHERE id=?`);
+    f.store.db.transaction(() => {
+      f.store.db.prepare("UPDATE attention_facts SET ordinal=1000 WHERE id=?").run(original.id);
+      for (let index = 1; index <= 160; index++) {
+        cloneFact.run(index, `history-${index}`, original.version, index % 2 ? "completion" : "question",
+          "2026-10-15T00:09:00.000Z", index % 2 ? null : date, original.id);
+      }
+      cloneFact.run(161, "expired", original.version, "question", "2026-10-14T23:59:00.000Z", null, original.id);
+      cloneFact.run(162, "obsolete-version", original.version + 1, "question", "2026-10-15T00:09:00.000Z", null, original.id);
+    })();
+    const history = await list(f);
+    expect(history).toMatchObject({ hasMore: true, items: expect.arrayContaining([expect.objectContaining({ attentionId: "history-1" })]) });
+    expect(history.items.some((item) => item.attentionId === original.id)).toBe(false);
+
+    const input = { sessionId: f.session.id, limit: 1, actionableOnly: true };
+    const current = await attentionRpc(f.host, f.context, "attention.list", input);
+    expect(current).toMatchObject({ hasMore: false, nextAfter: 1000,
+      items: [{ attentionId: original.id, interactionId: "question", version: original.version, stale: false }] });
+    f.acl.clear();
+    await expect(attentionRpc(f.host, f.context, "attention.list", input)).rejects.toThrow("FORBIDDEN");
+  });
+  it("requires device opt-in and preserves the reminder through bounded Expo retries", async () => {
+    let now = Date.parse(date);
+    const f = await fixture({ now: () => new Date(now), budgets: { maxAttempts: 2 } });
+    await f.start();
+    const subscription = await f.registerPush();
+    expect(subscription).toMatchObject({ projectId, status: "active" });
+    expect(subscription).not.toHaveProperty("token");
+    f.complete();
+    await f.host.flush();
+    expect(f.fetch).not.toHaveBeenCalled();
+    const [item] = (await list(f)).items;
+    const { id: originalId, version } = f.facts()[0]!;
+    expect(item).toMatchObject({ attentionId: originalId, version, kind: "completion" });
+
+    f.fetch.mockResolvedValueOnce(new Response(null, { status: 429 })).mockResolvedValueOnce(new Response(null, { status: 429 }));
+    await attentionRpc(f.host, f.context, "attention.setPreferences", { mode: "all", pushEnabled: true, expectedRevision: 0 });
+    expect(f.rows()).toMatchObject([{ attention_id: originalId, state: "pending", attempts: 1, result_code: "PUSH_RATE_LIMITED" }]);
+    now += 1999;
+    await f.host.flush();
+    expect(f.fetch).toHaveBeenCalledTimes(1);
+    now += 1;
+    await f.host.flush();
+    expect(f.fetch).toHaveBeenCalledTimes(2);
+    expect(f.rows()).toMatchObject([{ attention_id: originalId, state: "unavailable", attempts: 2, result_code: "PUSH_RATE_LIMITED" }]);
+    for (const [destination, request] of f.fetch.mock.calls) {
+      expect(destination).toBe(EXPO_PUSH_SEND_ENDPOINT);
+      const envelope = JSON.parse(String(request?.body));
+      expect(envelope.data).toEqual({ v: 1, hostId, attentionId: originalId, sessionId: f.session.id, turnId: "turn", version, expiresAt: item?.expiresAt });
+      expect(envelope.collapseId).toBe(originalId);
+    }
+    now += 10_000;
+    await f.host.flush();
+    expect(f.fetch).toHaveBeenCalledTimes(2);
+    expect(f.facts()).toHaveLength(1);
   });
   it("uses saved current lease scopes/generation and Session ACL for Direct/Relay RPC instead of payload actors", async () => {
     const f = await fixture(); await f.start(); f.question();
@@ -208,7 +279,7 @@ describe("owned Host attention binding", () => {
     const engine = new CommandEngine(store); const interaction = new InteractionService(engine, { resolveSession: () => ({ provider: "claude" }) }); services.push(interaction);
     const restarted = createHostAttentionBindings({ ...f.options, store, owner, devices: registry, interactions: interaction, assertActorSession: (deviceId, sessionId) => { if (!store.getSession(sessionId) || !store.getDevice(deviceId) || store.getDevice(deviceId)?.revokedAt) throw new Error("FORBIDDEN"); } }); hosts.push(restarted); restarted.start(); await restarted.flush();
     expect(f.fetch).toHaveBeenCalledOnce(); expect(store.db.prepare("SELECT state,attempts FROM attention_deliveries ORDER BY state").all()).toEqual([{ state: "accepted", attempts: 1 }, { state: "outcome_unknown", attempts: 1 }]);
-    expect(store.db.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 12 });
+    expect(store.db.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: SUPPORTED_SCHEMA_VERSION });
     const lease = registry.openLease(f.device.id, { kind: "relay", generation: 3, protocolVersion: 2, capabilities: ["attention-v1"], close: vi.fn() });
     const view = await attentionRpc(restarted, { leaseId: lease.leaseId, generation: 3 }, "attention.list", {}) as AttentionListResponse; expect(view.items).toHaveLength(2);
     await restarted.postCommitWake(originalCommit).catch(() => {}); expect(f.fetch).toHaveBeenCalledOnce();

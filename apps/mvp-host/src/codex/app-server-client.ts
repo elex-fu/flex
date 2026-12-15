@@ -2,6 +2,7 @@ import type { SpawnOptions } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { ManagedProcessRegistry, type ProcessStopResult } from "../lifecycle/managed-process-registry.js";
 import type { ManagedChildHandle } from "../lifecycle/managed-child-handle.js";
+import { PRODUCER_STOP_DEADLINE_MS } from "../lifecycle/host-lifecycle.js";
 import { JsonlDecoder } from "./jsonl-decoder.js";
 
 export type JsonRpcId = string | number;
@@ -24,7 +25,10 @@ export type AppServerClientHandlers = {
 
 export interface AppServerClient {
   start(): Promise<void>;
+  reportedRuntimeVersion?(): string | undefined;
   request<T = JsonObject>(method: string, params?: JsonObject, timeoutMs?: number): Promise<T>;
+  /** Writes on the existing peer and checks the target immediately before sending. */
+  requestExisting?<T = JsonObject>(method: string, params: JsonObject, timeoutMs: number, beforeWrite: (id: JsonRpcId) => void): Promise<T>;
   notify(method: string, params?: JsonObject): void;
   respond(id: JsonRpcId, result: JsonObject): boolean;
   respondError(id: JsonRpcId, code: number, message: string): boolean;
@@ -44,6 +48,24 @@ type PendingRequest = {
 type RpcErrorShape = { code?: unknown; message?: unknown; data?: unknown };
 const MAX_RPC_LINE_BYTES = 2 * 1024 * 1024;
 
+export class CodexAppServerRpcError extends Error {
+  readonly code: number | undefined;
+  readonly rpcMessage: string;
+
+  constructor(method: string, error: RpcErrorShape) {
+    const rpcMessage = String(error.message ?? "unknown error");
+    super(`Codex ${method} failed (${String(error.code ?? "unknown")}): ${rpcMessage}`);
+    this.code = typeof error.code === "number" ? error.code : undefined;
+    this.rpcMessage = rpcMessage;
+  }
+}
+
+/** The first product token belongs to app-server; the suffix can echo OS and client versions. */
+export function codexHandshakeVersion(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.length > 512) return undefined;
+  return /^[A-Za-z][A-Za-z0-9_. -]{0,127}\/(\d+\.\d+\.\d+(?:-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?)(?: \(|$)/.exec(value)?.[1];
+}
+
 /**
  * Minimal bidirectional JSON-RPC peer for `codex app-server`'s default stdio
  * transport. The app-server intentionally omits the `jsonrpc` field and uses
@@ -59,6 +81,7 @@ export class StdioAppServerClient implements AppServerClient {
   private readonly pending = new Map<string, PendingRequest>();
   private closed = false;
   private closing = false;
+  private runtimeVersion: string | undefined;
 
   constructor(
     private readonly options: {
@@ -88,9 +111,15 @@ export class StdioAppServerClient implements AppServerClient {
     return this.startPromise;
   }
 
+  reportedRuntimeVersion(): string | undefined { return this.runtimeVersion; }
+
   async request<T = JsonObject>(method: string, params: JsonObject = {}, timeoutMs = 30_000): Promise<T> {
     await this.start();
     return this.sendRequest<T>(method, params, timeoutMs);
+  }
+
+  requestExisting<T = JsonObject>(method: string, params: JsonObject, timeoutMs: number, beforeWrite: (id: JsonRpcId) => void): Promise<T> {
+    return this.sendRequest<T>(method, params, timeoutMs, beforeWrite);
   }
 
   notify(method: string, params: JsonObject = {}): void {
@@ -109,7 +138,7 @@ export class StdioAppServerClient implements AppServerClient {
     void this.closeAndWait().catch(() => {});
   }
 
-  closeAndWait(deadlineMs = 5_000): Promise<ProcessStopResult> {
+  closeAndWait(deadlineMs = PRODUCER_STOP_DEADLINE_MS): Promise<ProcessStopResult> {
     this.closing = true;
     this.rejectPending(new Error("CODEX_APP_SERVER_CLOSED"));
     this.closePromise ??= this.processes.closeAndWait(deadlineMs).then((result) => {
@@ -150,14 +179,15 @@ export class StdioAppServerClient implements AppServerClient {
       this.handleExit(new Error(`Codex app-server exited (${exit.signal ?? exit.code ?? "unknown"})`));
     });
 
-    await this.sendRequest("initialize", {
+    const initialized = await this.sendRequest<JsonObject>("initialize", {
       clientInfo: { name: "flyx", title: "Flyx Mobile Host", version: "0.0.1" },
       capabilities: { experimentalApi: false },
     }, 30_000);
+    this.runtimeVersion = codexHandshakeVersion(initialized?.userAgent);
     this.notify("initialized", {});
   }
 
-  private sendRequest<T>(method: string, params: JsonObject, timeoutMs: number): Promise<T> {
+  private sendRequest<T>(method: string, params: JsonObject, timeoutMs: number, beforeWrite?: (id: JsonRpcId) => void): Promise<T> {
     if (this.closed || this.closing || !this.process) return Promise.reject(new Error("CODEX_APP_SERVER_UNAVAILABLE"));
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
@@ -173,21 +203,26 @@ export class StdioAppServerClient implements AppServerClient {
       });
       try {
         this.options.beforeRequest?.(method,params);
-        if (!this.write({ method, id, params })) throw new Error(`Could not write Codex app-server request: ${method}`);
+        if (!this.write({ method, id, params }, beforeWrite && (() => beforeWrite(id)))) throw new Error(`Could not write Codex app-server request: ${method}`);
       } catch(error) {
         clearTimeout(timer); this.pending.delete(String(id)); reject(error);
       }
     });
   }
 
-  private write(message: JsonObject): boolean {
+  private write(message: JsonObject, beforeWrite?: () => void): boolean {
     const stdin = this.process?.stdin;
     if (this.closed || this.closing || !stdin?.writable) return false;
+    let frame: string;
     try {
-      // A false return only signals stream backpressure; the frame was still
-      // accepted into Node's write buffer and must not be treated as failure.
-      const frame = `${JSON.stringify(message)}\n`;
+      frame = `${JSON.stringify(message)}\n`;
       if (Buffer.byteLength(frame, "utf8") > MAX_RPC_LINE_BYTES) return false;
+    } catch {
+      return false;
+    }
+    beforeWrite?.();
+    try {
+      // Node's false return signals stream backpressure: the frame is queued.
       stdin.write(frame);
       return true;
     } catch {
@@ -212,8 +247,7 @@ export class StdioAppServerClient implements AppServerClient {
       this.pending.delete(String(message.id));
       clearTimeout(pending.timer);
       if (isRecord(message.error)) {
-        const rpcError = message.error as RpcErrorShape;
-        pending.reject(new Error(`Codex ${pending.method} failed (${String(rpcError.code ?? "unknown")}): ${String(rpcError.message ?? "unknown error")}`));
+        pending.reject(new CodexAppServerRpcError(pending.method, message.error));
       } else {
         pending.resolve(message.result);
       }

@@ -6,6 +6,7 @@ import {
   ServerHelloV2Schema,
   TransportGenerationSchema,
 } from "./handshake.js";
+import { SESSION_DIRECTORY_DELTA_LIMIT, SessionSummaryV2Schema } from "./session-api.js";
 
 const ApplicationRpcErrorSchema = z.object({
   code: z.string().min(1).max(128),
@@ -60,6 +61,15 @@ export const EventFrameV2Schema = z.object({
 }).strict().refine((frame) => frame.sessionId === frame.event.sessionId, "Event belongs to a different session");
 export type EventFrameV2 = z.infer<typeof EventFrameV2Schema>;
 
+/** With directory deltas negotiated, summaries replace existing rows. Omission invalidates the directory. */
+export const SessionDirectoryChangedFrameV2Schema = z.strictObject({
+  type: z.literal("session.directory.changed"),
+  transportGeneration: TransportGenerationSchema,
+  sessions: z.array(SessionSummaryV2Schema).min(1).max(SESSION_DIRECTORY_DELTA_LIMIT)
+    .refine((sessions) => new Set(sessions.map(({ sessionId }) => sessionId)).size === sessions.length).optional(),
+});
+export type SessionDirectoryChangedFrameV2 = z.infer<typeof SessionDirectoryChangedFrameV2Schema>;
+
 export const PingFrameV2Schema = z.object({
   type: z.literal("ping"),
   nonce: ProtocolIdentifierSchema,
@@ -87,6 +97,7 @@ export const ApplicationFrameSchema = z.union([
   RequestFrameV2Schema,
   ResponseFrameV2Schema,
   EventFrameV2Schema,
+  SessionDirectoryChangedFrameV2Schema,
   PingFrameV2Schema,
   PongFrameV2Schema,
   ProtocolErrorFrameV2Schema,

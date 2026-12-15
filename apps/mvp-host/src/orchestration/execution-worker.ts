@@ -21,7 +21,7 @@ export type ExecutionWorkerOptions = {
   assertWriteReady?(): void;
   onDispatch?(intent: ExecutionIntentRow, context: DispatchContext): Promise<void> | void;
   /** Runs while the intent is still pending, before the claim; a queued task waiting here for host capacity stays cancellable. */
-  beforeClaim?(intent: ExecutionIntentRow): Promise<void> | void;
+  beforeClaim?(intent: ExecutionIntentRow, revalidate: () => void): Promise<void> | void;
   beforeDispatch?(intent: ExecutionIntentRow, context: DispatchContext): Promise<void> | void;
   afterTerminal?(intent: ExecutionIntentRow, outcome: ProviderOutcome): Promise<void> | void;
   onStartOutcome(intent: ExecutionIntentRow, outcome: ProviderOutcome): Promise<void> | void;
@@ -88,7 +88,9 @@ export class ExecutionWorker {
         || intent.dispatchContext.hostOwnerGeneration !== this.options.owner.generation) continue;
       if (this.scheduled.has(intent.id) || (this.draining && (intent.kind === "start_turn" || generic))) continue;
       if (intent.kind === "start_turn" && this.runtimes.isBusy(intent.dispatchContext.runtimeId)) continue;
-      if (!generic && intent.kind !== "start_turn" && !this.runtimes.matches(intent.dispatchContext)) continue;
+      // A queued steer must settle even if its original Turn finished while
+      // it waited for the control lane. Its handler rechecks the live target.
+      if (!generic && intent.kind !== "start_turn" && intent.kind !== "steer_turn" && !this.runtimes.matches(intent.dispatchContext)) continue;
       if (!generic && intent.kind !== "start_turn" && this.scheduledControls >= this.controls.maxQueued) continue;
       const control = !generic && intent.kind !== "start_turn";
       if (control) this.scheduledControls++;
@@ -154,7 +156,7 @@ export class ExecutionWorker {
       if (!intent.dispatchContext && !generic) throw new Error("DISPATCH_CONTEXT_MISSING");
       // Admission side effects (e.g. activation withdrawal) must commit outside the claim transaction.
       this.validateDevice(intent);
-      if (intent.kind === "start_turn" || this.options.beforeClaim) await this.options.beforeClaim?.(intent);
+      if (intent.kind === "start_turn" || this.options.beforeClaim) await this.options.beforeClaim?.(intent, () => this.validateDevice(intent));
       if (this.stopped) return;
       const afterWait = this.execution.get(intent.id);
       if (!afterWait || afterWait.state !== "pending") {
@@ -249,7 +251,7 @@ export class ExecutionWorker {
       await this.options.afterTerminal?.(intent, { status: "cancelled", evidence: { kind: "not-dispatched" } }); return;
     }
     this.options.failed?.(error, intent);
-    if (invoked && intent.dispatchContext) this.runtimes.retainUnknown(intent.dispatchContext);
+    if (invoked && intent.kind !== "steer_turn" && intent.dispatchContext) this.runtimes.retainUnknown(intent.dispatchContext);
     if (this.operationHandlers.has(intent.kind)) { await this.settleOperation(intent, {
       status: invoked ? "outcome_unknown" : "settled", resultCode: reason, result: { evidence: { kind: invoked ? "unknown" : "not-dispatched" } },
     }); return; }
@@ -277,7 +279,7 @@ export class ExecutionWorker {
           ? { status: "failed", error: reason, evidence } : { status: "outcome_unknown", error: reason, evidence })
           : this.settleControl(intent, { status: state === "claimed" ? "not_dispatched" : "outcome_unknown", evidence, error: reason });
         if (result && typeof (result as Promise<void>).then === "function") throw new Error("RECOVERY_COMMIT_MUST_BE_SYNCHRONOUS");
-        if (state !== "claimed" && intent.dispatchContext) this.runtimes.retainUnknown(intent.dispatchContext);
+        if (state !== "claimed" && intent.kind !== "steer_turn" && intent.dispatchContext) this.runtimes.retainUnknown(intent.dispatchContext);
       }
     }
   }

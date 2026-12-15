@@ -64,7 +64,7 @@ async function fixture() {
   const adapter: ProviderAdapter = { provider: "codex", workspace,
     status: async () => { throw new Error("Paid Provider forbidden"); }, preflight: async () => { throw new Error("Paid Provider forbidden"); },
     runTurn: async (_turnId: string, prompt: string) => { await applyFixtureFiles(prompt); return outcome; },
-    beginTurn: (_context, prompt: string) => { void applyFixtureFiles(prompt); return { outcome: Promise.resolve(outcome) }; },
+    beginTurn: (_context, prompt: string) => ({ outcome: applyFixtureFiles(prompt).then(() => outcome) }),
     interrupt: async () => "accepted", respondApproval: () => true };
   const application = await createHostApplication({ store, owner, identity,
     configuration: { workspaces: [{ workspaceId: "workspace", root: workspace }], providerInstances: [{ providerInstanceId: "provider", provider: "codex", executable, policyCapabilities: ["workspaceWrite"] }] },
@@ -92,7 +92,7 @@ async function fixture() {
     });
     if (!result.handled) throw new Error("TURN_NOT_HANDLED");
     const runtime = application.catalog.registry.loaded(sessionId) as SessionOrchestrator;
-    await runtime.worker.drainOperations();
+    expect(await runtime.worker.drainOperations(25_000), "Turn and checkpoint operations must settle").toBe(true);
   };
   const rpc = async (method: string, payload: unknown, commandId?: string) => {
     const result = await application.checkpoints.dispatchCheckpoint({ id: randomUUID(), method, payload, ...(commandId ? { commandId } : {}) }, {
@@ -103,7 +103,6 @@ async function fixture() {
   };
   const drainRevertWork = async () => {
     const runtime = application.catalog.registry.loaded(sessionId) as SessionOrchestrator;
-    runtime.worker.scan();
     await runtime.worker.drainDispatch();
   };
   const captures = () => store.db.prepare("SELECT checkpoint_id, phase, turn_id, attempt_id, status FROM checkpoint_captures WHERE session_id=? AND phase IN ('before','after') ORDER BY rowid").all(sessionId) as { checkpoint_id: string; phase: string; turn_id: string; attempt_id: string; status: string }[];

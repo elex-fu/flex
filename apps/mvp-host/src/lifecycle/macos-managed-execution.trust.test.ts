@@ -67,6 +67,7 @@ describe("macos execution facts trust (§6 sceneVersion threading)", () => {
   it("rejects endorsements stored outside a 0700 directory", async () => {
     const directory = await endorsementRoot();
     await mkdir(join(directory, "shared"), { mode: 0o755 });
+    await chmod(join(directory, "shared"), 0o755);
     const source = generateHostIdentity();
     const destination = generateHostIdentity();
     const endorsementPath = join(directory, "shared", "compatibility-endorsement.json");

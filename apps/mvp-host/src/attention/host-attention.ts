@@ -1,5 +1,5 @@
 import { z, ZodError } from "zod";
-import { AttentionCapability, AttentionMethodScopes, AttentionRegisterPushRequestSchema, AttentionPresenceRequestSchema, AttentionRouteSchema, InteractionSchema, type Interaction, type AttentionRoute, type SessionEvent } from "@flyx/mvp-protocol";
+import { AttentionActionableListCapability, AttentionCapability, AttentionMethodScopes, AttentionRegisterPushRequestSchema, AttentionPresenceRequestSchema, AttentionRouteSchema, InteractionSchema, type Interaction, type AttentionRoute, type SessionEvent } from "@flyx/mvp-protocol";
 import type { DeviceRegistry, ConnectionPrincipal } from "../auth/device-registry.js";
 import type { InteractionService } from "../interaction/interaction-service.js";
 import { retainInteractionProjection } from "../interaction/interaction-store.js";
@@ -144,7 +144,7 @@ export class HostAttention {
   }
   rpc(): HostAttentionRpc | undefined { try { this.assertDeliveryReady(); return this.port; } catch { return undefined; } }
   capabilities(): string[] {
-    try { this.assertDeliveryReady(); return [AttentionCapability]; } catch { return []; }
+    try { this.assertDeliveryReady(); return [AttentionCapability, AttentionActionableListCapability]; } catch { return []; }
   }
   async handle(context: AttentionLeaseContext, method: string, payload: unknown): Promise<unknown> {
     try {

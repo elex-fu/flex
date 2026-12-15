@@ -13,7 +13,7 @@ import { compatibilityDigest } from "./compatibility-integrity.js";
  *
  * Pure data + derivations only; no I/O, no store access.
  */
-export type CompatibilitySceneSegmentId = "basic" | "approval" | "interrupt" | "reconnect" | "resume";
+export type CompatibilitySceneSegmentId = "basic" | "approval" | "interrupt" | "reconnect" | "resume" | "recovery" | "recovery-readback" | "steer";
 export type CompatibilitySceneSegment = Readonly<{
   id: CompatibilitySceneSegmentId;
   /** Fixed per scene version; pinned end-to-end by the scene policy. */
@@ -27,11 +27,11 @@ export type CompatibilitySceneSegment = Readonly<{
    * which deterministically raises the second approval card.
    */
   prompts?: readonly string[];
-  /** Segment turns per run. Every scene keeps the 10-turn basic baseline. */
+  /** Required observations per run. Every scene keeps the 10-turn basic baseline. */
   repetitions: number;
-  /** Command-id family size for this segment (one command per turn). */
+  /** Command-id family size (one per new Turn; readbacks have none). */
   commandCount: number;
-  capability: "turn" | "approval" | "interrupt" | "reconnect";
+  capability: CompatibilitySceneCapability;
 }>;
 
 export const COMPATIBILITY_SCENE_BASIC_PROMPT = "回复 OK 两个字母，不要做任何其他事";
@@ -55,6 +55,11 @@ export const COMPATIBILITY_SCENE_RECONNECT_PROMPT = COMPATIBILITY_SCENE_BASIC_PR
  * so the provider must continue the source Session's native thread.
  */
 export const COMPATIBILITY_SCENE_RESUME_PROMPT = "我们之前的对话里我让你回复什么？只回复那两个字，不要做任何其他事";
+export const COMPATIBILITY_SCENE_RECOVERY_PROMPT = "仅回复 RECOVERY_OK，不要执行工具或修改文件";
+export const COMPATIBILITY_STEER_SCENE_VERSION = "flyx-c10-steer-v1";
+export const COMPATIBILITY_SCENE_STEER_START = "Text-only control test. Without using tools, write 150 words about blank paper. Follow a subsequent instruction if one arrives.";
+export const COMPATIBILITY_SCENE_STEER_RESULT = "FLYX_STEER_VERIFIED";
+export const COMPATIBILITY_SCENE_STEER_PROMPT = `Change of plan. Your entire final answer must be exactly ${COMPATIBILITY_SCENE_STEER_RESULT}. Do not use tools.`;
 
 export const BASIC_SEGMENT: CompatibilitySceneSegment = Object.freeze({
   id: "basic", prompt: COMPATIBILITY_SCENE_BASIC_PROMPT, repetitions: 10, commandCount: 10, capability: "turn",
@@ -81,6 +86,15 @@ const RECONNECT_SEGMENT: CompatibilitySceneSegment = Object.freeze({
 const RESUME_SEGMENT: CompatibilitySceneSegment = Object.freeze({
   id: "resume", prompt: COMPATIBILITY_SCENE_RESUME_PROMPT, repetitions: 1, commandCount: 1, capability: "reconnect",
 });
+const RECOVERY_SEGMENT: CompatibilitySceneSegment = Object.freeze({
+  id: "recovery", prompt: COMPATIBILITY_SCENE_RECOVERY_PROMPT, repetitions: 3, commandCount: 3, capability: "recovery",
+});
+const RECOVERY_READBACK_SEGMENT: CompatibilitySceneSegment = Object.freeze({
+  id: "recovery-readback", prompt: COMPATIBILITY_SCENE_RECOVERY_PROMPT, repetitions: 3, commandCount: 0, capability: "recovery",
+});
+const STEER_SEGMENT: CompatibilitySceneSegment = Object.freeze({
+  id: "steer", prompt: COMPATIBILITY_SCENE_STEER_START, repetitions: 1, commandCount: 1, capability: "steer",
+});
 
 /** sceneVersion -> ordered segments. Registry insertion order is irrelevant; lookups are by key. */
 export const SCENE_REGISTRY: ReadonlyMap<string, readonly CompatibilitySceneSegment[]> = new Map([
@@ -90,9 +104,12 @@ export const SCENE_REGISTRY: ReadonlyMap<string, readonly CompatibilitySceneSegm
   ["flyx-c6-reconnect-v1", Object.freeze([BASIC_SEGMENT, RECONNECT_SEGMENT])],
   ["flyx-c7-interactive-v1", Object.freeze([BASIC_SEGMENT, APPROVAL_SEGMENT, INTERRUPT_SEGMENT, RECONNECT_SEGMENT])],
   ["flyx-c8-resume-v1", Object.freeze([BASIC_SEGMENT, RESUME_SEGMENT])],
+  ["flyx-c9-recovery-v1", Object.freeze([BASIC_SEGMENT, RECOVERY_SEGMENT])],
+  ["flyx-c9-recovery-v2", Object.freeze([BASIC_SEGMENT, RECOVERY_READBACK_SEGMENT])],
+  [COMPATIBILITY_STEER_SCENE_VERSION, Object.freeze([BASIC_SEGMENT, APPROVAL_SEGMENT, STEER_SEGMENT])],
 ]);
 
-export type CompatibilitySceneCapability = "turn" | "approval" | "interrupt" | "reconnect";
+export type CompatibilitySceneCapability = "turn" | "approval" | "interrupt" | "reconnect" | "recovery" | "steer";
 
 /** Resolve a scene's ordered segments; undefined for unregistered versions. */
 export function sceneSegments(sceneVersion: string): readonly CompatibilitySceneSegment[] | undefined {

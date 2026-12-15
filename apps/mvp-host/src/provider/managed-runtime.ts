@@ -5,16 +5,9 @@ import type { ManagedChildExit, ManagedChildHandle } from "../lifecycle/managed-
 import type { DispatchContext } from "./types.js";
 import { dispatchContextForTurn } from "./types.js";
 import { supportsNativeStop } from "../lifecycle/managed-stop-contract.js";
+import { PRODUCER_STOP_DEADLINE_MS } from "../lifecycle/host-lifecycle.js";
 
-/**
- * Verified producer-stop deadline for turn finalize and host shutdown.
- * The stop sequence itself escalates stdin.close → SIGTERM → SIGKILL and then
- * polls for group absence; long codex turns with a live app-server process
- * tree have repeatedly exceeded the previous 5s bound, flipping a healthy
- * turn into RUNTIME_STOP_UNVERIFIED retention (observed codex r2/r4 and
- * web-e2e-codex). Callers may still pass an explicit shorter deadline.
- */
-export const PRODUCER_STOP_DEADLINE_MS = 30_000;
+export { PRODUCER_STOP_DEADLINE_MS };
 
 export type NativeSpawnRequest = Omit<SpawnOptions, "cwd" | "env"> & { command: string; args: readonly string[]; cwd: string; env: NodeJS.ProcessEnv };
 export interface ProviderExecutionBoundary {

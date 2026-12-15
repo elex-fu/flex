@@ -146,3 +146,7 @@ export * from "./session-api.js";
 export * from "./revert-api.js";
 export * from "./worktree-api.js";
 export * from "./session-service.js";
+export * from "./turn-queue-api.js";
+export * from "./child-task-api.js";
+export * from "./automation-api.js";
+export * from "./automation-links.js";

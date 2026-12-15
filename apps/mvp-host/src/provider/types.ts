@@ -99,15 +99,17 @@ export type AdapterEvent =
       result: string;
       costUsd: number;
       numTurns: number;
+      usage?: { input: number; output: number; cached: number };
       terminalReason?: string;
     }
     | {
       kind: "turn_failed";
       subtype: string;
       errors: string[];
+      usage?: { input: number; output: number; cached: number };
       terminalReason?: string;
     }
-    | { kind: "turn_cancelled"; reason: string }
+    | { kind: "turn_cancelled"; reason: string; usage?: { input: number; output: number; cached: number } }
   ) & AdapterEventEnvelope;
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
@@ -179,6 +181,7 @@ export interface ProviderAdapter {
   runTurn(turnId: string, prompt: string, resumeSessionId?: string, context?: DispatchContext): Promise<TurnOutcome>;
   beginTurn?(context: DispatchContext, prompt: string, resumeSessionId?: string): ProviderRun;
   deliverControl?(context: DispatchContext, command: { kind: "interrupt_turn"; reason: string } | { kind: "respond_approval"; approvalId: string; action: ApprovalAction }): Promise<ProviderControlOutcome>;
+  steerTurn?(context: DispatchContext, prompt: string): Promise<ProviderControlOutcome>;
   interrupt(reason?: string): Promise<"accepted" | "already_terminal" | "unavailable">;
   respondApproval(approvalId: string, action: ApprovalAction): boolean;
   respondQuestion?(interactionId: string, answers: QuestionAnswers): NativeQuestionDelivery;

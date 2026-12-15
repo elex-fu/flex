@@ -13,6 +13,7 @@ import { readCompatibilityEvidence } from "./compatibility-evidence.js";
 import type { ProviderInstanceRecord } from "../storage/catalog-store.js";
 import type { DispatchContext } from "../provider/types.js";
 import { createCompatibilityCommittedRecorder, createCompatibilityRuntimeFacts, observedProviderVersion, recordManagedVersionObservation } from "./compatibility-runtime-facts.js";
+import { COMPATIBILITY_SCENE_STEER_PROMPT, COMPATIBILITY_SCENE_STEER_RESULT, COMPATIBILITY_SCENE_STEER_START, COMPATIBILITY_STEER_SCENE_VERSION, sceneSegmentCommandIds } from "./compatibility-scenes.js";
 import { measurePlannedNativeArtifact } from "./planned-native-artifact.js";
 const databases: Database.Database[] = []; const roots: string[] = [];
 afterEach(async () => { vi.unstubAllEnvs(); for (const db of databases.splice(0)) db.close(); for (const root of roots.splice(0)) await rm(root,{recursive:true,force:true}); });
@@ -104,8 +105,8 @@ async function recoveryFixture(provider:"codex"|"claude"="codex") {
     ...(provider==="claude"?{RUN_REAL_CLAUDE:"1"}:{RUN_REAL_CODEX:"1"})})) vi.stubEnv(key,value);
   const path=join(f.directory,"native.jsonl");
   const assertSceneObservation=vi.fn();
-  const recorder=()=>createCompatibilityCommittedRecorder({db,identity:generateHostIdentity(),path,runId:"fixture-run",entryDigest:hash("f"),
-    facts:createCompatibilityRuntimeFacts(f.options),assertSceneObservation});
+  const recorder=(sceneVersion?: string)=>createCompatibilityCommittedRecorder({db,identity:generateHostIdentity(),path,runId:"fixture-run",entryDigest:hash("f"),
+    facts:createCompatibilityRuntimeFacts(f.options),assertSceneObservation,sceneVersion});
   const observation={state:"terminal" as const,nativeSessionId:"native-session",nativeTurnId:"native-turn",status:"completed" as const,
     evidence:{kind:"native-terminal" as const,sourceId:"sha256:thread-read-digest",verifiedVersion:"1.2.3"}};
   return {...f,path,recorder,assertSceneObservation,observation};
@@ -145,6 +146,36 @@ describe("recovery-inspection evidence recorder",()=>{
 });
 
 describe("committed-stop interactive evidence recorder",()=>{
+  it.each(["matched", "wrong acknowledgement", "wrong final answer"])("records steer only for the original native completion with a confirmed control (%s)",async(testCase)=>{
+    const f=await recoveryFixture(); const {db,context}=f;
+    const [startCommandId]=sceneSegmentCommandIds(COMPATIBILITY_STEER_SCENE_VERSION,"fixture-run","steer");
+    const commandId=`${startCommandId}-steer`;
+    db.exec(`ALTER TABLE command_receipts ADD COLUMN request_hash TEXT;
+      ALTER TABLE execution_intents ADD COLUMN command_id TEXT;
+      ALTER TABLE execution_intents ADD COLUMN auth_subject_id TEXT;
+      ALTER TABLE execution_intents ADD COLUMN request_hash TEXT;
+      ALTER TABLE execution_intents ADD COLUMN dispatch_context_json TEXT;
+      ALTER TABLE execution_intents ADD COLUMN result_json TEXT;
+      ALTER TABLE execution_intents ADD COLUMN state TEXT;
+      ALTER TABLE execution_intents ADD COLUMN actor_kind TEXT;`);
+    const response=JSON.stringify({turnId:context.flyxTurnId,status:"delivered",evidence:{kind:"native-ack",sourceId:testCase==="wrong acknowledgement"?"other-turn:steer:7":"native-turn:steer:7"}});
+    db.prepare("INSERT INTO command_receipts VALUES(?,?,?,?,?,?,?)").run("device",commandId,"session.steerTurn","completed",response,context.sessionId,hash("b"));
+    const intent=db.prepare("INSERT INTO execution_intents VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)");
+    intent.run("start-intent",context.sessionId,context.flyxTurnId,context.attemptId,"start_turn",JSON.stringify({prompt:COMPATIBILITY_SCENE_STEER_START}),startCommandId,"device",hash("c"),JSON.stringify(context),null,"settled","device");
+    intent.run("steer-intent",context.sessionId,context.flyxTurnId,context.attemptId,"steer_turn",JSON.stringify({prompt:COMPATIBILITY_SCENE_STEER_PROMPT,turnId:context.flyxTurnId,nativeSessionId:"native-session",nativeTurnId:"native-turn"}),commandId,"device",hash("b"),JSON.stringify(context),response,"settled","device");
+    db.prepare("UPDATE session_events SET sequence=3").run();
+    const event=db.prepare("INSERT INTO session_events VALUES(?,?,?,?,?)");
+    event.run("steer-requested",context.sessionId,1,"turn.steer.requested",JSON.stringify({turnId:context.flyxTurnId,commandId}));
+    event.run("completion",context.sessionId,2,"assistant.message.completed",JSON.stringify({turnId:context.flyxTurnId,dispatchContext:context,nativeItemId:"codex-item",
+      text:testCase==="wrong final answer"?"Original answer":COMPATIBILITY_SCENE_STEER_RESULT}));
+    const recorder=f.recorder(COMPATIBILITY_STEER_SCENE_VERSION);
+    await recorder.afterCommittedNativeStop(context);
+    await recorder.drain();
+    const entries=readCompatibilityEvidence(f.path).entries;
+    expect(entries.map((entry)=>entry.kind)).toEqual(testCase==="matched"?["turn","steer"]:["turn"]);
+    if (testCase==="matched") expect(entries[1]).toMatchObject({provider:"codex",nativeEvent:"turn/steer",evidenceCode:"NATIVE_STEER_VERIFIED",
+      attemptIdHash:entries[0]!.attemptIdHash,nativeTurnIdHash:entries[0]!.nativeTurnIdHash,stopRef:entries[0]!.stopRef});
+  });
   it("records an interrupt capability when a commanded cancellation terminates the turn",async()=>{
     const f=await recoveryFixture();
     f.db.prepare("UPDATE session_events SET type='turn.cancelled'").run();

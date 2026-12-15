@@ -8,7 +8,7 @@ const open: Array<{ host: SessionOrchestrator; root: string }> = [];
 afterEach(async () => { for (const f of open.splice(0)) { await f.host.closeAndWait().catch(() => {}); await removeFixture(f.root); } });
 
 /** A finalization that pauses inside the post-turn hook: the checkout lease stays held while the hook is pending. */
-function gatedFixture(gate: Promise<void>, entered: { promise: Promise<void> }) {
+function gatedFixture(gate: Promise<void>, entered: { resolve(): void }) {
   return fixture({ executionHooks: { afterTerminal: () => { entered.resolve(); return gate; } }, startTurnBusyWaitMs: 5_000 });
 }
 async function fixture(overrides: Partial<ConstructorParameters<typeof SessionOrchestrator>[0]> = {}) {

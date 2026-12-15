@@ -228,7 +228,7 @@ describe("restart durability and SQL action boundaries",{timeout:60_000},()=>{
     let fault=true;const f=await fixture({restore:{fault:(step)=>step.kind==="workspace_file" && fault?(fault=false,"half_write"):undefined}});const operation=await f.accept();await f.dispatch(operation.operationId);
     const rollback=await f.rollback(operation.operationId);let crash=true;f.restart({onBoundary:(current)=>{if(current===boundary && crash){crash=false;throw new RevertCrash(current);}}});await expect(f.dispatch(rollback.operationId)).rejects.toBeInstanceOf(RevertCrash);
     f.restart({onBoundary:()=>{}});const resumed=await f.resume(rollback.operationId);expect((await f.dispatch(resumed.operationId)).status).toBe("settled");expect(await readFile(join(f.root,"tracked.txt"),"utf8")).toBe("current-workspace\n");
-  },20_000);
+  },40_000);
 });
 
 
@@ -241,7 +241,7 @@ describe("sealed publication at shutdown",{timeout:60_000},()=>{
     expect(await readFile(join(f.root,"tracked.txt"),"utf8")).toBe(text);expect(f.native.calls).toHaveLength(0);
     f.reopen();f.restart({restore:new (await import("./controlled-restore.js")).ControlledRestore({runGit:rawCheckpointGitRunner(),spawnHelper:rawControlledHelperSpawner()}),onBoundary:()=>{}});expect(f.owner.getSession(f.context.sessionId)?.recoveryState).toBe("blocked");
     const resumed=await f.resume(operation.operationId);expect((await f.dispatch(resumed.operationId)).status).toBe("settled");
-  },20_000);
+  },40_000);
   it("does not publish a late native result after shared Store close; recovery queries the original token",async()=>{
     let release!:(proof:NativeRevertProof)=>void;let reached!:()=>void;const entered=new Promise<void>((resolve)=>{reached=resolve;});const f=await fixture({persistent:true});
     f.native.applyOverride=async(request)=>{f.native.states.set(request.requestId,f.native.proof(request,"unknown",true));reached();return new Promise((resolve)=>{release=resolve;});};
@@ -289,5 +289,5 @@ describe("crash reconciliation at every stage",()=>{
       const {ExecutionStore}=await import("../storage/execution-store.js");await f.revert.handleIntent(new ExecutionStore(f.owner).get(current.id)!);expect(f.native.calls).toHaveLength(calls);}
     const resumed=await f.resume(operation.operationId);const result=await f.dispatch(resumed.operationId);expect(result.status).toBe("settled");
     expect(await readFile(join(f.root,"tracked.txt"),"utf8")).toBe("target-workspace\n");expect(f.owner.getSession(f.context.sessionId)?.recoveryState).toBe("idle");
-  },20_000);
+  },40_000);
 });

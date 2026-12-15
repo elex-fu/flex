@@ -1,6 +1,6 @@
 import type { SqliteStore } from "../storage/db.js";
 import { assertHostOwner, type HostOwnerHandle } from "./host-owner.js";
-import { HostLifecycle } from "./host-lifecycle.js";
+import { HOST_SHUTDOWN_DEADLINE_MS, HostLifecycle } from "./host-lifecycle.js";
 import { OperationRegistry, type OperationKind } from "./operation-registry.js";
 import type { RuntimeCloseReport } from "../session/orchestrator.js";
 import type { RuntimeCloseReport as CatalogRuntimeCloseReport } from "../session/session-registry.js";
@@ -116,7 +116,7 @@ export class CatalogHostLifecycle {
     this.transports.add(close);
     return () => { if (this.admitting) this.transports.delete(close); };
   }
-  closeAndWait(deadlineMs = 5000): Promise<RuntimeCloseReport> {
+  closeAndWait(deadlineMs = HOST_SHUTDOWN_DEADLINE_MS): Promise<RuntimeCloseReport> {
     if (this.closing) return this.closing;
     if (!Number.isFinite(deadlineMs) || deadlineMs < 0 || deadlineMs > 60000) throw new Error("HOST_SHUTDOWN_DEADLINE_INVALID");
     this.deadlineAt = Date.now() + deadlineMs;

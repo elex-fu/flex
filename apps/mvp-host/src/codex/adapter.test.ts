@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolve } from "node:path";
-import { CodexAdapter } from "./adapter.js";
+import { CodexAdapter, restrictedEnvironment } from "./adapter.js";
+import { CodexAppServerRpcError, StdioAppServerClient, codexHandshakeVersion } from "./app-server-client.js";
 import type {
   AppServerClient,
   AppServerClientHandlers,
@@ -12,6 +13,31 @@ import type {
 import type { AdapterEvent, DispatchContext } from "../provider/types.js";
 import { PRODUCER_STOP_DEADLINE_MS } from "../provider/managed-runtime.js";
 
+it("reads the app-server's version without accepting echoed client or OS versions", () => {
+  expect(codexHandshakeVersion("Codex Desktop/0.167.0-alpha.3.2 (Mac OS 26.5.2; arm64) flyx/0.0.1")).toBe("0.167.0-alpha.3.2");
+  expect(codexHandshakeVersion("codex_cli_rs/0.164.0 (Mac OS 26.5.2; arm64)")).toBe("0.164.0");
+  expect(codexHandshakeVersion("Codex Desktop (Mac OS 26.5.2; arm64) flyx/0.0.1")).toBeUndefined();
+});
+
+it("preserves inherited lowercase proxy settings without forwarding unrelated variables", () => {
+  const environment = {
+    http_proxy: "http://127.0.0.1:61000",
+    https_proxy: "http://127.0.0.1:61001",
+    all_proxy: "socks5://127.0.0.1:61002",
+    no_proxy: "localhost,127.0.0.1",
+  };
+  for (const [key, value] of Object.entries(environment)) vi.stubEnv(key, value);
+  vi.stubEnv("FLYX_UNRELATED_TEST_VALUE", "not forwarded");
+  try {
+    const child = restrictedEnvironment();
+    expect(child).toMatchObject(environment);
+    expect(child).not.toHaveProperty("FLYX_UNRELATED_TEST_VALUE");
+    expect(() => restrictedEnvironment({ https_proxy: environment.https_proxy })).toThrow("PROVIDER_ENVIRONMENT_INVALID");
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
 class FakeAppServerClient implements AppServerClient {
   readonly requests: Array<{ method: string; params: JsonObject }> = [];
   readonly responses: Array<{ id: JsonRpcId; result?: JsonObject; error?: { code: number; message: string } }> = [];
@@ -19,6 +45,8 @@ class FakeAppServerClient implements AppServerClient {
   nativeTurnSequence = 0;
   readonly failures = new Map<string, number>();
   turnStart: (() => Promise<JsonObject>) | undefined;
+  turnSteer: ((params: JsonObject) => Promise<JsonObject>) | undefined;
+  beforeExistingRequest: (() => void) | undefined;
 
   constructor(readonly handlers: AppServerClientHandlers, readonly startClient: () => void = () => {}) {}
 
@@ -46,7 +74,14 @@ class FakeAppServerClient implements AppServerClient {
       if (this.turnStart) return await this.turnStart() as T;
       return { turn: { id: `codex-turn-${++this.nativeTurnSequence}`, status: "inProgress", items: [] } } as T;
     }
+    if (method === "turn/steer") return (this.turnSteer ? await this.turnSteer(params) : { turnId: params.expectedTurnId }) as T;
     return {} as T;
+  }
+
+  async requestExisting<T = JsonObject>(method: string, params: JsonObject, _timeoutMs: number, beforeWrite: (id: JsonRpcId) => void): Promise<T> {
+    this.beforeExistingRequest?.();
+    beforeWrite(this.requests.length + 1);
+    return this.request<T>(method, params);
   }
 
   notify(): void {}
@@ -86,13 +121,16 @@ afterEach(() => {
   while (adapters.length) adapters.pop()!.close();
 });
 
-function setup(options: { startFailures?: number; requestFailure?: string; rotateClientEachTurn?: boolean; onClient?: (client: FakeAppServerClient) => void; onEvent?: (event: AdapterEvent) => void } = {}) {
+function setup(options: { effort?: "high"; model?: string; startFailures?: number; requestFailure?: string; rotateClientEachTurn?: boolean; turnTimeoutMs?: number; onClient?: (client: FakeAppServerClient) => void; onEvent?: (event: AdapterEvent) => void } = {}) {
   const events: AdapterEvent[] = [];
   let client: FakeAppServerClient | undefined;
   let startFailures = options.startFailures ?? 0;
   const adapter = new CodexAdapter({
     workspace: resolve(process.cwd(), "../../packages/claude-fixtures"),
     executable: process.execPath,
+    ...(options.effort ? { effort: options.effort } : {}),
+    ...(options.model ? { model: options.model } : {}),
+    ...(options.turnTimeoutMs === undefined ? {} : { turnTimeoutMs: options.turnTimeoutMs }),
     ...(options.rotateClientEachTurn !== undefined ? { rotateClientEachTurn: options.rotateClientEachTurn } : {}),
     onEvent: (event) => { events.push(event); options.onEvent?.(event); },
     clientFactory: (handlers) => {
@@ -117,6 +155,43 @@ async function waitFor(predicate: () => boolean): Promise<void> {
 }
 
 describe("CodexAdapter", () => {
+  it("forwards explicit local model and effort to the native turn", async () => {
+    const state = setup({ model: "fixture-model", effort: "high" });
+    const result = state.adapter.runTurn("configured-turn", "task");
+    await waitFor(() => state.client.requests.some((r) => r.method === "turn/start"));
+    expect(state.client.requests.find((r) => r.method === "turn/start")?.params).toMatchObject({ model: "fixture-model", effort: "high" });
+    complete(state.client, "codex-turn-1"); await expect(result).resolves.toMatchObject({ status: "completed" });
+  });
+  it("counts cumulative token deltas once, ignores stale turns, and preserves the baseline on continuation", async () => {
+    const state = setup();
+    const first = state.adapter.runTurn("usage-first", "task");
+    await waitFor(() => state.events.some((e) => e.kind === "native_binding"));
+    const notify = (turnId: string, input: number, output: number, cached: number) => state.client.notification("thread/tokenUsage/updated", { threadId: "codex-thread-new", turnId, tokenUsage: { total: { inputTokens: input, outputTokens: output, cachedInputTokens: cached } } });
+    notify("codex-turn-1", 10, 5, 2); notify("codex-turn-1", 30, 8, 7); notify("codex-turn-1", 30, 8, 7);
+    complete(state.client, "codex-turn-1"); await first;
+    expect(state.events.find((e) => e.kind === "turn_completed" && e.turnId === "usage-first")).toMatchObject({ usage: { input: 30, output: 8, cached: 7 } });
+    const second = state.adapter.runTurn("usage-next", "continue", "codex-thread-new");
+    await waitFor(() => state.events.some((e) => e.kind === "native_binding" && e.turnId === "usage-next"));
+    notify("codex-turn-1", 900, 900, 900); notify("codex-turn-2", 40, 12, 8);
+    complete(state.client, "codex-turn-2"); await second;
+    expect(state.events.find((e) => e.kind === "turn_completed" && e.turnId === "usage-next")).toMatchObject({ usage: { input: 10, output: 4, cached: 1 } });
+  });
+  it("leaves resumed usage unreported when the original cumulative baseline is unavailable", async () => {
+    const state = setup(), turn = state.adapter.runTurn("usage-restored", "continue", "persisted-thread");
+    await waitFor(() => state.events.some((e) => e.kind === "native_binding"));
+    state.client.notification("thread/tokenUsage/updated", { threadId: "persisted-thread", turnId: "codex-turn-1", tokenUsage: { total: { inputTokens: 10000, outputTokens: 500, cachedInputTokens: 300 } } });
+    state.client.notification("turn/completed", { threadId: "persisted-thread", turn: { id: "codex-turn-1", status: "completed", items: [] } });
+    await turn;
+    expect(state.events.find((e) => e.kind === "turn_completed")).not.toHaveProperty("usage");
+  });
+  it("reports its own deadline as failed only after the native interrupt is confirmed", async () => {
+    const state = setup({ turnTimeoutMs: 10 }), turn = state.adapter.runTurn("deadline", "task");
+    await waitFor(() => state.client?.requests.some((r) => r.method === "turn/interrupt"));
+    expect(state.events.some((e) => e.kind === "turn_failed" || e.kind === "turn_cancelled")).toBe(false);
+    state.client.notification("turn/completed", { threadId: "codex-thread-new", turn: { id: "codex-turn-1", status: "interrupted", items: [] } });
+    await expect(turn).resolves.toMatchObject({ status: "failed", error: "Codex turn timed out" });
+    expect(state.events.find((e) => e.kind === "turn_failed")).toMatchObject({ subtype: "turn_timeout" });
+  });
   it("keeps a malformed possible-send turn/start reply unknown without a fake terminal", async () => {
     const requested = deferred<void>(); const response = deferred<JsonObject>();
     const state = setup({ onClient: (client) => { client.turnStart = () => { requested.resolve(); return response.promise; }; } });
@@ -316,6 +391,97 @@ function complete(client: FakeAppServerClient, turnId: string, text = "complete"
   client.notification("item/completed", { ...scope, item: { type: "agentMessage", id: "reused-item", text } });
   client.notification("turn/completed", { threadId, turn: { id: turnId, status: "completed", items: [] } });
 }
+
+describe("Codex native steer", () => {
+  it("refuses an existing-peer request without starting a disconnected peer", async () => {
+    const launch = vi.fn(() => { throw new Error("A live-only request cannot launch Codex"); });
+    const beforeWrite = vi.fn();
+    const peer = new StdioAppServerClient({
+      executable: process.execPath, cwd: process.cwd(), env: {}, spawn: launch,
+      handlers: { onNotification() {}, onRequest() {}, onExit() {} },
+    });
+    await expect(peer.requestExisting("turn/steer", {}, 100, beforeWrite)).rejects.toThrow("CODEX_APP_SERVER_UNAVAILABLE");
+    expect(launch).not.toHaveBeenCalled();
+    expect(beforeWrite).not.toHaveBeenCalled();
+    await peer.closeAndWait();
+  });
+
+  it("sends the instruction only to the original live native Turn and accounts for each acknowledgement", async () => {
+    const state = setup();
+    const original = context("original-turn", 4);
+    const running = state.adapter.runTurn(original.flyxTurnId, "original task", undefined, original);
+    await waitFor(() => state.events.some((event) => event.kind === "native_binding"));
+    await expect(state.adapter.steerTurn({ ...original, attemptId: "wrong-attempt" }, "wrong target")).resolves.toMatchObject({
+      status: "not_dispatched", error: "STEER_TARGET_UNAVAILABLE",
+    });
+    const first = await state.adapter.steerTurn(original, "Append a clarification");
+    const second = await state.adapter.steerTurn(original, "Append another clarification");
+    expect(first).toMatchObject({ status: "delivered", evidence: { kind: "native-ack", sourceId: expect.stringMatching(/^codex-turn-1:steer:\d+$/) } });
+    expect(second).toMatchObject({ status: "delivered", evidence: { kind: "native-ack", sourceId: expect.stringMatching(/^codex-turn-1:steer:\d+$/) } });
+    expect(second.evidence).not.toEqual(first.evidence);
+    expect(state.client.requests.filter((request) => request.method === "turn/steer")).toEqual([
+      { method: "turn/steer", params: { threadId: "codex-thread-new", expectedTurnId: "codex-turn-1", input: [{ type: "text", text: "Append a clarification", text_elements: [] }] } },
+      { method: "turn/steer", params: { threadId: "codex-thread-new", expectedTurnId: "codex-turn-1", input: [{ type: "text", text: "Append another clarification", text_elements: [] }] } },
+    ]);
+    expect(state.client.requests.filter((request) => request.method === "turn/start")).toHaveLength(1);
+    complete(state.client, "codex-turn-1");
+    await expect(running).resolves.toMatchObject({ status: "completed", evidence: { kind: "native-terminal" } });
+    const next = context("next-turn", 5);
+    const nextRun = state.adapter.runTurn(next.flyxTurnId, "next", "codex-thread-new", next);
+    await waitFor(() => state.events.some((event) => event.kind === "native_binding" && event.turnId === next.flyxTurnId));
+    await expect(state.adapter.steerTurn(original, "past target")).resolves.toMatchObject({ status: "already_terminal", error: "STEER_TURN_ENDED" });
+    expect(state.client.requests.filter((request) => request.method === "turn/steer")).toHaveLength(2);
+    complete(state.client, "codex-turn-2");
+    await expect(nextRun).resolves.toMatchObject({ status: "completed" });
+  });
+
+  it("revalidates the original Turn at the write boundary", async () => {
+    const state = setup();
+    const original = context("original-turn", 4);
+    const running = state.adapter.runTurn(original.flyxTurnId, "original task", undefined, original);
+    await waitFor(() => state.events.some((event) => event.kind === "native_binding"));
+    state.client.beforeExistingRequest = () => complete(state.client, "codex-turn-1");
+    await expect(state.adapter.steerTurn(original, "too late")).resolves.toMatchObject({ status: "already_terminal", error: "STEER_TURN_ENDED" });
+    expect(state.client.requests.filter((request) => request.method === "turn/steer")).toHaveLength(0);
+    await expect(running).resolves.toMatchObject({ status: "completed", evidence: { kind: "native-terminal" } });
+  });
+
+  it("accepts a matching in-flight acknowledgement even when the original Turn completes first", async () => {
+    const state = setup();
+    const original = context("original-turn", 4);
+    const running = state.adapter.runTurn(original.flyxTurnId, "original task", undefined, original);
+    await waitFor(() => state.events.some((event) => event.kind === "native_binding"));
+    const ack = deferred<JsonObject>();
+    state.client.turnSteer = () => ack.promise;
+    const steering = state.adapter.steerTurn(original, "clarification");
+    complete(state.client, "codex-turn-1");
+    await expect(running).resolves.toMatchObject({ status: "completed", evidence: { kind: "native-terminal" } });
+    ack.resolve({ turnId: "codex-turn-1" });
+    await expect(steering).resolves.toMatchObject({ status: "delivered", evidence: { kind: "native-ack" } });
+  });
+
+  it.each([
+    { name: "ended native Turn", reject: new CodexAppServerRpcError("turn/steer", { code: -32600, message: "no active turn to steer" }), outcome: { status: "not_dispatched", error: "STEER_TURN_ENDED" } },
+    { name: "different native Turn", reject: new CodexAppServerRpcError("turn/steer", { code: -32600, message: "expected active turn id `codex-turn-1` but found `codex-turn-2`" }), outcome: { status: "not_dispatched", error: "STEER_TURN_ENDED" } },
+    { name: "unsupported method", reject: new CodexAppServerRpcError("turn/steer", { code: -32601, message: "Method not found" }), outcome: { status: "not_dispatched", error: "STEER_UNSUPPORTED" } },
+    { name: "known native rejection", reject: new CodexAppServerRpcError("turn/steer", { code: -32600, message: "cannot steer a review turn" }), outcome: { status: "not_dispatched", error: "STEER_NATIVE_REJECTED" } },
+    { name: "unconfirmed delivery", reject: new Error("RPC timed out"), outcome: { status: "outcome_unknown", evidence: { kind: "unknown", reason: "STEER_OUTCOME_UNKNOWN" } } },
+    { name: "mismatched acknowledgement", result: { turnId: "codex-turn-2" }, outcome: { status: "outcome_unknown", evidence: { kind: "unknown", reason: "STEER_ACK_MISMATCH" } } },
+  ])("records $name without changing the original Turn outcome", async ({ reject, result, outcome }) => {
+    const state = setup();
+    const original = context("original-turn", 4);
+    const running = state.adapter.runTurn(original.flyxTurnId, "original task", undefined, original);
+    await waitFor(() => state.events.some((event) => event.kind === "native_binding"));
+    state.client.turnSteer = async () => {
+      if (reject) throw reject;
+      return result ?? {};
+    };
+    await expect(state.adapter.steerTurn(original, "clarification")).resolves.toMatchObject(outcome);
+    expect(state.client.requests.filter((request) => request.method === "turn/steer")).toHaveLength(1);
+    complete(state.client, "codex-turn-1");
+    await expect(running).resolves.toMatchObject({ status: "completed", evidence: { kind: "native-terminal" } });
+  });
+});
 
 describe("Codex Engine dispatch fence", () => {
   it.each(["client", "thread", "turn"])("fences %s preparation/start failure and the next successful streamed Turn", async (stage) => {

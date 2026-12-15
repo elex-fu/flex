@@ -107,7 +107,7 @@ export class WorktreeStore {
       const op = this.operation(id), current = this.require(op.worktreeId);
       const next: ManagedWorktreeRecord = { ...current, state: current.initialState ?? "blocked", revision: current.revision + 1 };
       this.save(next);
-      this.db.prepare("UPDATE worktree_operations SET state='failed',error_code=?,updated_at=? WHERE operation_id=?").run(code, this.now(), id);
+      this.db.prepare("UPDATE worktree_operations SET state='failed',stage='not_dispatched',error_code=?,updated_at=? WHERE operation_id=?").run(code, this.now(), id);
       if (op.kind !== "create") assertSync(publish(next, this.operation(id)));
       return this.operation(id);
     })();

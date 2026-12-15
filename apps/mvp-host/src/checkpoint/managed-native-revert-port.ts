@@ -3,11 +3,11 @@ import type Database from "better-sqlite3";
 import { fileURLToPath } from "node:url";
 import { StdioAppServerClient, type AppServerClient, type AppServerClientHandlers, type JsonObject } from "../codex/app-server-client.js";
 import { APP_SERVER_SECURITY_ARGS, restrictedEnvironment } from "../codex/adapter.js";
-import { ManagedRuntimeController, type ManagedRuntimeOptions, type PreparedNativeRuntime } from "../provider/managed-runtime.js";
+import { ManagedRuntimeController, PRODUCER_STOP_DEADLINE_MS, type ManagedRuntimeOptions, type PreparedNativeRuntime } from "../provider/managed-runtime.js";
 import type { DispatchContext } from "../provider/types.js";
 import type { ProcessStopResult } from "../lifecycle/managed-process-registry.js";
 import { bindingDigest } from "./git-driver.js";
-import type { ManagedNativeRevertPort, NativeRevertHandle, NativeRevertHistory, NativeRevertMutation, NativeRevertMutationJournal, NativeRevertMutationReceipt } from "./native-revert-drivers.js";
+import type { ManagedNativeRevertPort, NativeRevertHandle, NativeRevertHistory, NativeRevertMutation, NativeRevertMutationJournal, NativeRevertMutationReceipt, NativeRevertReadScope } from "./native-revert-drivers.js";
 import { CheckpointError } from "./types.js";
 
 export const MANAGED_NATIVE_REVERT_BOUNDARY_VERSION = "managed-native-revert-v1";
@@ -20,9 +20,9 @@ export type ManagedNativeRevertPortOptions = {
    * including after owner restart. Read contexts are fresh managed inspections. */
   contextFor(handle: NativeRevertHandle, mutation?: NativeRevertMutation): DispatchContext;
   /** Checks exact actor/lease/owner/request gate synchronously at spawn and RPC write. */
-  assertCurrent(handle: NativeRevertHandle, mutation?: NativeRevertMutation): void;
+  assertCurrent(handle: NativeRevertHandle, mutation?: NativeRevertMutation, scope?: NativeRevertReadScope): void;
   /** Original native producers only; a queued, not-yet-invoked Turn is allowed. */
-  nativeState(handle: NativeRevertHandle): { quiescent: boolean; pendingRequest: boolean };
+  nativeState(handle: NativeRevertHandle, scope?: NativeRevertReadScope): { quiescent: boolean; pendingRequest: boolean };
   inspectExecution(context: DispatchContext): NativeRevertExecutionObservation | Promise<NativeRevertExecutionObservation>;
   codex: { executable: string; environment?: Readonly<Record<string, string>> };
   claude?: { helperPath?: string; nodeExecutable?: string; environment?: Readonly<Record<string, string>> };
@@ -69,9 +69,9 @@ export class HostManagedNativeRevertPort implements ManagedNativeRevertPort {
   private readonly controller: ManagedRuntimeController;
   constructor(private readonly options: ManagedNativeRevertPortOptions) { this.controller = new ManagedRuntimeController(options.runtime); }
   supportsTransition(provider: "codex" | "claude", mode: "revert" | "workspaceRestore"): boolean { return provider === "codex" || mode === "revert" && Boolean(this.options.claude); }
-  async read(handle: NativeRevertHandle): Promise<NativeRevertHistory> {
-    const raw = await this.run(handle, undefined, handle.provider === "codex" ? "read" : "claude-read");
-    const state = this.options.nativeState(handle);
+  async read(handle: NativeRevertHandle, scope?: NativeRevertReadScope): Promise<NativeRevertHistory> {
+    const raw = await this.run(handle, undefined, handle.provider === "codex" ? "read" : "claude-read", scope);
+    const state = this.options.nativeState(handle, scope);
     return { provider: handle.provider, nativeSessionId: handle.nativeSessionId, verifiedVersion: handle.verifiedVersion,
       sourceId: raw.sourceId, entries: handle.provider === "codex" ? parseCodexRevertHistory(raw.value, handle) : parseClaudeRevertHistory(raw.value, handle),
       quiescent: state.quiescent, pendingRequest: state.pendingRequest };
@@ -99,7 +99,8 @@ export class HostManagedNativeRevertPort implements ManagedNativeRevertPort {
     if (!record || bindingDigest(record.mutation) !== bindingDigest(mutation)) throw new Error("NATIVE_REQUEST_REBOUND");
     // No runtime preparation and no native RPC/SDK call in this path.
     const observation = await this.options.inspectExecution(this.context(mutation.originalHandle, mutation));
-    const native = this.options.nativeState(mutation.originalHandle);
+    const { operationId, requestId, requestDigest } = mutation;
+    const native = this.options.nativeState(mutation.originalHandle, { kind: "provider", operationId, requestId, requestDigest });
     const receipt = record.receipt;
     if (receipt?.state === "not_dispatched") return { ...receipt, sourceId: bindingDigest({ original: receipt.sourceId, observation }), quiescent: observation.quiescent, pendingRequest: observation.pendingRequest };
     return { operationId: mutation.operationId, requestId: mutation.requestId, requestDigest: mutation.requestDigest,
@@ -114,9 +115,9 @@ export class HostManagedNativeRevertPort implements ManagedNativeRevertPort {
     if(!mutation&&handle.captureContext&&bindingDigest(context)!==bindingDigest(handle.captureContext))throw new Error("NATIVE_CAPTURE_CONTEXT_REBOUND");
     return context;
   }
-  private async run(handle: NativeRevertHandle, mutation: NativeRevertMutation | undefined, action: "read" | "claude-read" | "mutate"): Promise<{ value: unknown; sourceId: string }> {
+  private async run(handle: NativeRevertHandle, mutation: NativeRevertMutation | undefined, action: "read" | "claude-read" | "mutate", scope?: NativeRevertReadScope): Promise<{ value: unknown; sourceId: string }> {
     const context = this.context(handle, mutation), fixed = bindingDigest(context);
-    const assert = () => { this.options.assertCurrent(handle, mutation); if (fixed !== bindingDigest(this.context(handle, mutation))) throw new Error("NATIVE_REVERT_CONTEXT_REBOUND"); };
+    const assert = () => { this.options.assertCurrent(handle, mutation, scope); if (fixed !== bindingDigest(this.context(handle, mutation))) throw new Error("NATIVE_REVERT_CONTEXT_REBOUND"); };
     assert();
     const runtime = await (this.options.prepareRuntime?.(context) ?? this.controller.prepare(context));
     let client: AppServerClient | undefined, value: unknown, failure: unknown, stop: ProcessStopResult | undefined;
@@ -160,7 +161,7 @@ export class HostManagedNativeRevertPort implements ManagedNativeRevertPort {
       }
       bounded(value);
     } catch (error) { failure = error; }
-    finally { try { if (client?.closeAndWait) await client.closeAndWait(this.options.timeoutMs ?? 5_000); stop = await runtime.closeAndWait(this.options.timeoutMs ?? 5_000); } catch (error) { failure ??= error; } }
+    finally { try { if (client?.closeAndWait) await client.closeAndWait(this.options.timeoutMs ?? PRODUCER_STOP_DEADLINE_MS); stop = await runtime.closeAndWait(this.options.timeoutMs ?? PRODUCER_STOP_DEADLINE_MS); } catch (error) { failure ??= error; } }
     if (!stop || !stopped(stop)) {
       const record = stop?.records[0];
       throw new CheckpointError("NATIVE_HELPER_STOP_UNKNOWN", "Native history helper stop is unverified", { cause: failure,

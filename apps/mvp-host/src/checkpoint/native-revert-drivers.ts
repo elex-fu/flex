@@ -4,6 +4,7 @@ import { bindingDigest } from "./git-driver.js";
 import type { NativeRevertDriver, NativeRevertPreparation, NativeRevertProof, NativeRevertRequest } from "./revert-types.js";
 import { CheckpointError } from "./types.js";
 import type { DispatchContext } from "../provider/types.js";
+import type { CheckpointLease } from "./types.js";
 
 export const NATIVE_REVERT_DRIVER_VERSION = "native-revert-v1";
 export type NativeRevertProvider = "codex" | "claude";
@@ -43,12 +44,16 @@ export type NativeRevertMutationReceipt = {
   state: "completed" | "not_dispatched" | "unknown";
   quiescent: boolean; pendingRequest: boolean; nativeHandle?: NativeRevertHandle;
 };
+/** Private scope for reading a fenced Session; never taken from an RPC body. */
+export type NativeRevertReadScope =
+  | { kind: "safety"; lease: CheckpointLease }
+  | { kind: "provider"; operationId: string; requestId: string; requestDigest: string };
 export interface ManagedNativeRevertPort {
   readonly kind: "managed-native-revert";
   readonly boundaryVersion: string;
   supportsTransition?(provider: NativeRevertProvider, mode: NativeRevertRequest["mode"]): boolean;
   /** Actual thread/read(includeTurns:true), or a managed SDK history reader. */
-  read(handle: NativeRevertHandle): Promise<NativeRevertHistory>;
+  read(handle: NativeRevertHandle, scope?: NativeRevertReadScope): Promise<NativeRevertHistory>;
   /** Managed helper only; revalidate the exact current execution permit at spawn.
    * No direct SDK subprocess or user transcript mutation. */
   execute(mutation: NativeRevertMutation): Promise<NativeRevertMutationReceipt>;
@@ -65,6 +70,10 @@ export interface NativeRevertMutationJournal {
   get(operationId: string, requestId: string): Promise<NativeRevertJournalRecord | undefined>;
   record(mutation: NativeRevertMutation, receipt: NativeRevertMutationReceipt): Promise<void>;
 }
+export type NativeRevertDispatchAuthority = {
+  contextFor(mutation: NativeRevertMutation): DispatchContext;
+  assertDispatch(mutation: NativeRevertMutation): void;
+};
 export type NativeRevertDriverOptions = {
   /** Trusted private metadata from native_handles / versioned checkpoint anchors.
    * Never enrich a public/canonical handle using client-supplied offsets. */
@@ -95,6 +104,10 @@ function handle(value: unknown): NativeRevertHandle {
 }
 function nonempty(value: unknown): value is string { return typeof value === "string" && value.length > 0; }
 function equal(a: unknown, b: unknown): boolean { return bindingDigest(a) === bindingDigest(b); }
+function providerReadScope(mutation: NativeRevertMutation): NativeRevertReadScope {
+  const { operationId, requestId, requestDigest } = mutation;
+  return { kind: "provider", operationId, requestId, requestDigest };
+}
 function sameScope(a: NativeRevertHandle, b: NativeRevertHandle): boolean {
   return a.provider === b.provider && a.providerInstanceId === b.providerInstanceId && a.workspaceId === b.workspaceId && a.workspacePath === b.workspacePath &&
     a.configurationFingerprint === b.configurationFingerprint && a.verifiedVersion === b.verifiedVersion;
@@ -148,7 +161,7 @@ abstract class ProviderDriver implements NativeRevertDriver {
     // BEFORE claiming: a read that outlives the Service deadline must never leave
     // a late continuation able to send against its now-blocked operation.
     if (await this.options.journal.get(request.operationId, request.requestId)) return this.query(request);
-    const before = await this.read(boundary.originalHandle);
+    const before = await this.read(boundary.originalHandle, providerReadScope(mutation));
     if (!before.quiescent || before.pendingRequest || !equal(before.entries, boundary.originalEntries)) return this.proof(request, "unknown", before.sourceId, false, before.pendingRequest);
     this.validate(request);
     // Service-owned claim rechecks the active exact operation/attempt/lease/actor
@@ -171,6 +184,7 @@ abstract class ProviderDriver implements NativeRevertDriver {
     const record = await this.options.journal.get(request.operationId, request.requestId);
     if (!record) return this.proof(request, "unknown", "no_original_dispatch", false, false);
     if (!equal(record.mutation, mutation)) throw new CheckpointError("NATIVE_REQUEST_REBOUND", "Native operation or request identity changed");
+    const scope = providerReadScope(mutation);
     try {
     let receipt: NativeRevertMutationReceipt;
     try { receipt = await this.options.port.query(structuredClone(mutation)); this.checkReceipt(mutation, receipt); }
@@ -185,18 +199,18 @@ abstract class ProviderDriver implements NativeRevertDriver {
     }
     if (!receipt.quiescent || receipt.pendingRequest) return this.proof(request, "unknown", receipt.sourceId, false, receipt.pendingRequest);
     if (receipt.state === "not_dispatched") {
-      const original = await this.read(boundary.originalHandle);
+      const original = await this.read(boundary.originalHandle, scope);
       return this.proof(request, equal(original.entries, boundary.originalEntries) && original.quiescent && !original.pendingRequest ? "not_applied" : "unknown", original.sourceId, original.quiescent, original.pendingRequest);
     }
     if (request.mode === "workspaceRestore" || this.provider === "claude") {
       if (receipt.state !== "completed" || !receipt.nativeHandle) return this.proof(request, "unknown", receipt.sourceId, true, false);
       const next = handle(receipt.nativeHandle);
       if (!sameScope(boundary.originalHandle, next) || next.nativeSessionId === boundary.originalHandle.nativeSessionId) throw new CheckpointError("NATIVE_EVIDENCE_MISMATCH", "Fork/new conversation did not create a separate native session");
-      const history = await this.read(next);
+      const history = await this.read(next, scope);
       const expected = request.mode === "workspaceRestore" ? [] : boundary.targetEntries.map((entry) => entry.digest);
       const actual = request.mode === "workspaceRestore" ? history.entries : history.entries.map((entry) => entry.digest);
       // Original conversation must still exist and be unchanged after Claude fork.
-      const original = await this.read(boundary.originalHandle);
+      const original = await this.read(boundary.originalHandle, scope);
       if (!history.quiescent || history.pendingRequest || !equal(actual, expected) || original && (!original.quiescent || original.pendingRequest || !equal(original.entries, boundary.originalEntries))) return this.proof(request, "unknown", history.sourceId, false, history.pendingRequest || Boolean(original?.pendingRequest));
       // The fork's UUIDs are new. Never persist the old message/Turn anchors on
       // the new native binding, even when the helper copied its input handle.
@@ -212,7 +226,7 @@ abstract class ProviderDriver implements NativeRevertDriver {
     }
     // Codex rollback can be proved after response loss by an exact persisted prefix
     // plus the original helper's stopped/no-pending evidence. Never roll back twice.
-    const history = await this.read(boundary.originalHandle);
+    const history = await this.read(boundary.originalHandle, scope);
     if (!history.quiescent || history.pendingRequest || !equal(history.entries, boundary.targetEntries)) return this.proof(request, "unknown", history.sourceId, history.quiescent, history.pendingRequest);
     const next = { ...boundary.originalHandle };
     delete next.nativeMessageId; delete next.nativeBeforeMessageId;
@@ -238,8 +252,8 @@ abstract class ProviderDriver implements NativeRevertDriver {
     if (!matchesBinding(metadata, binding)) throw new CheckpointError("NATIVE_HANDLE_INVALID", "Private native metadata belongs to a different canonical Session binding");
     return metadata;
   }
-  private async read(original: NativeRevertHandle): Promise<NativeRevertHistory> {
-    const history = await this.options.port.read(structuredClone(original));
+  private async read(original: NativeRevertHandle, scope?: NativeRevertReadScope): Promise<NativeRevertHistory> {
+    const history = await this.options.port.read(structuredClone(original), scope);
     if (history.provider !== this.provider || history.nativeSessionId !== original.nativeSessionId || history.verifiedVersion !== original.verifiedVersion || !nonempty(history.sourceId) ||
       !Array.isArray(history.entries) || history.entries.some((entry) => !nonempty(entry.id) || !nonempty(entry.digest)) || new Set(history.entries.map((entry) => entry.id)).size !== history.entries.length) {
       throw new CheckpointError("NATIVE_EVIDENCE_MISMATCH", "Native reader returned a different or malformed persisted history");

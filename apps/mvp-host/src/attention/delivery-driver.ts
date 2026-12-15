@@ -93,8 +93,15 @@ export class ExpoAttentionDriver implements AttentionDeliveryDriver {
       const timeout = AbortSignal.timeout(this.timeoutMs);
       const response = await (this.options.fetch ?? globalThis.fetch)(EXPO_PUSH_SEND_ENDPOINT, {
         method: "POST", redirect: "error", headers: this.headers(),
-        // Data-only wakeup. No prompt, title, reason, body, path, Diff or action.
-        body: JSON.stringify({ to: subscription.token, data: payload, ttl: Math.max(1, Math.ceil(remaining / 1000)), priority: "normal", contentAvailable: true, collapseId: payload.attentionId }),
+        body: JSON.stringify({
+          to: subscription.token,
+          title: "Flyx",
+          body: "A Host update is available.",
+          channelId: "flyx-attention",
+          data: payload,
+          ttl: Math.max(1, Math.ceil(remaining / 1000)),
+          collapseId: payload.attentionId,
+        }),
         signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       });
       if (response.status === 429) {

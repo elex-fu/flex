@@ -14,7 +14,7 @@ import { ExecutionStore } from "../storage/execution-store.js";
 import { authorizeCompatibilityRun } from "./compatibility-import.js";
 import { compatibilityEvidenceArtifactDigest, type CompatibilityEvidenceArtifact } from "./compatibility-evidence.js";
 import { COMPATIBILITY_BASIC_PROMPT } from "./compatibility-readiness.js";
-import { compatibilitySceneCommandIds, COMPATIBILITY_SCENE_APPROVAL_PROMPT, COMPATIBILITY_SCENE_APPROVAL_PROMPT_2 } from "./compatibility-scenes.js";
+import { compatibilitySceneCommandIds, COMPATIBILITY_SCENE_APPROVAL_PROMPT, COMPATIBILITY_SCENE_APPROVAL_PROMPT_2, COMPATIBILITY_SCENE_STEER_PROMPT, COMPATIBILITY_SCENE_STEER_START, COMPATIBILITY_STEER_SCENE_VERSION } from "./compatibility-scenes.js";
 import { createCompatibilityScenePolicy, createCompatibilityVersionProbeAuthority, type CompatibilityScenePermit } from "./compatibility-scene-policy.js";
 const cleanup: Array<() => Promise<void>> = []; const originalArgv = [...process.argv];
 afterEach(async () => { vi.unstubAllEnvs(); process.argv = [...originalArgv]; for (const close of cleanup.splice(0).reverse()) await close(); });
@@ -150,6 +150,20 @@ describe("opaque isolated first-scene policy", () => {
     expect(() => f.policy.authorizeControl({ ...interrupt, method: "session.startTurn" as never })).toThrow("COMPATIBILITY_SCENE_REQUEST_REJECTED");
     const permit = f.policy.authorizeControl(interrupt);
     f.setBaseline(false); expect(() => f.policy.assertResource(permit, f.binding)).toThrow("NATIVE_BOUNDARY_UNAVAILABLE");
+  });
+  it("binds a steer permit to the fixed prompt, actor, original turn and command", async () => {
+    const f = await fixture(COMPATIBILITY_STEER_SCENE_VERSION);
+    const startCommandId = f.policy.commandIds.at(-1)!;
+    const turn = f.store.createTurn({ sessionId: f.session.id, turnId: "original", authSubjectId: "actor", commandId: startCommandId, requestHash: rawHash("start"), prompt: COMPATIBILITY_SCENE_STEER_START, generation: 1 });
+    const control = { method: "session.steerTurn" as const, actorId: "actor", sessionId: f.session.id, turnId: turn.id,
+      commandId: `${startCommandId}-steer`, prompt: COMPATIBILITY_SCENE_STEER_PROMPT, requestHash: rawHash("steer") };
+    expect(() => f.policy.authorizeControl({ ...control, turnId: "other" })).toThrow("COMPATIBILITY_SCENE_REQUEST_REJECTED");
+    expect(() => f.policy.authorizeControl({ ...control, commandId: "another-command" })).toThrow("COMPATIBILITY_SCENE_REQUEST_REJECTED");
+    expect(() => f.policy.authorizeControl({ ...control, prompt: "arbitrary" })).toThrow("COMPATIBILITY_SCENE_REQUEST_REJECTED");
+    const permit = f.policy.authorizeControl(control);
+    expect(() => f.policy.assertResource(permit, f.binding)).not.toThrow();
+    f.store.db.prepare("UPDATE sessions SET active_turn_id=NULL WHERE id=?").run(f.session.id);
+    expect(() => f.policy.assertResource(permit, f.binding)).toThrow("COMPATIBILITY_SCENE_REQUEST_REJECTED");
   });
   it("admits a start on a Session that adopted the binding Session's native conversation (T3 resume)", async () => {
     const f = await fixture();

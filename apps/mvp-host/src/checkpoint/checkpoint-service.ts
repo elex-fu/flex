@@ -87,15 +87,8 @@ export class CheckpointService {
   /** Recovery may settle abandoned journals only after proving all old capture producers stopped. */
   reconcileInterruptedCaptures(sessionId: string, evidence: { capturesStopped: true }): CheckpointManifest[] {
     if (evidence.capturesStopped !== true || this.pending.size) throw new CheckpointError("CAPTURE_IN_PROGRESS", "Active captures must stop before recovery settles their journals");
-    const results: CheckpointManifest[] = [];
-    for (const initial of this.store.list(sessionId).filter((manifest) => manifest.status === "capturing")) {
-      const manifest: CheckpointManifest = { ...initial, status: "failed", completedAt: this.now(), errorCode: "CAPTURE_INTERRUPTED",
-        samplingConsistency: "unavailable", warnings: ["interrupted_capture_cannot_be_proven_exact"] };
-      this.store.finish(manifest);
-      if (manifest.phase === "before" || manifest.phase === "session_baseline") this.store.bindBaseline(manifest);
-      results.push(manifest);
-    }
-    return results;
+    return this.store.list(sessionId).filter((manifest) => manifest.status === "capturing")
+      .map((initial) => this.store.interruptCapture(initial, this.now()));
   }
   async getTurnDiff(input: { sessionId: string; turnId: string; attemptId: string; layer?: "workspace" | "index"; cursor?: string; limit?: number }): Promise<CheckpointDiffPage> {
     const before = this.store.findAttempt(input.sessionId, input.turnId, input.attemptId, "before");

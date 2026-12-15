@@ -4,7 +4,7 @@ import { dispatchContextForTurn } from "../provider/types.js";
 import type { DispatchContext, ProviderId } from "../provider/types.js";
 import type { ProcessIdentity } from "../lifecycle/process-inspector.js";
 import type { ProcessBoundaryEvidence, ProcessTreeStopEvidence } from "../lifecycle/managed-process-evidence.js";
-import type { NativeHandle, NativeTurnObservation } from "../provider/native-history.js";
+import type { NativeHandle, NativeInspectionExecutionEvidence, NativeTurnObservation } from "../provider/native-history.js";
 import type { CommandReceiptUpdate, SessionRow, SqliteStore, TurnRow } from "./db.js";
 import type { ExecutionIntentUpdate, PlannedEvent } from "../orchestration/command-contract.js";
 
@@ -23,7 +23,9 @@ export type ExecutionRecoveryObservation = {
   workspaceState: "clear" | "held" | "unknown";
   reason?: string;
   evidence?: { kind: "process-tree-stopped" | "managed-processes-stopped"; sourceId: string; ownerId: string; ownerGeneration: number; resourceKeys: readonly string[]; processRecordIds?: readonly string[] };
+  inspectionExecution?: NativeInspectionExecutionEvidence;
 };
+export type RecoveryWorkspaceObservation = ExecutionRecoveryObservation["workspaceState"] | { state: ExecutionRecoveryObservation["workspaceState"]; inspectionExecution: NativeInspectionExecutionEvidence };
 export type NotDispatchedRecoveryOutcome = Readonly<{ status: "failed" | "cancelled"; sourceId: string; context: DispatchContext }>;
 export type RecoveryTarget = {
   session: SessionRow; turn: TurnRow; context?: DispatchContext; nativeHandle?: NativeHandle;

@@ -15,6 +15,7 @@ import { fenceAdapterEvent, type DispatchContext, type ProviderAdapter, type Pro
 import { SessionOrchestrator } from "../session/orchestrator.js";
 import type { SessionRuntimeContext } from "../session/session-registry.js";
 import { openOwned } from "../storage/open-store.js";
+import { SUPPORTED_SCHEMA_VERSION } from "../storage/migrations/schema-version.js";
 import { rawWorkspaceGitQuery } from "../test-support/managed-git-fixtures.js";
 import { createCatalogInteractionBindings, type CatalogInteractionBindings, type CatalogInteractionsOptions } from "./catalog-interactions.js";
 const cleanup: Array<() => Promise<unknown> | void> = [];
@@ -332,10 +333,10 @@ describe("Catalog interaction bindings", () => {
     expect(() => f.bindings.runtimeOptions({ ...context, session: { ...context.session, providerInstanceId: "foreign" } })).toThrow("INTERACTION_RUNTIME_BINDING_INVALID");
     const options = f.bindings.runtimeOptions(context);
     expect(f.bindings.runtimeOptions(context)).toBe(options);
-    f.store.db.prepare("INSERT INTO schema_migrations(version,applied_at) VALUES(13,?)").run(new Date().toISOString());
+    f.store.db.prepare("INSERT INTO schema_migrations(version,applied_at) VALUES(?,?)").run(SUPPORTED_SCHEMA_VERSION + 1, new Date().toISOString());
     expect(f.bindings.interactionCapabilities()).toEqual([]);
     expect(() => createCatalogInteractionBindings({ catalog: f.catalog, assertAdmission: () => { } })).toThrow();
-    f.store.db.prepare("DELETE FROM schema_migrations WHERE version=13").run();
+    f.store.db.prepare("DELETE FROM schema_migrations WHERE version=?").run(SUPPORTED_SCHEMA_VERSION + 1);
     expect(f.runtimeFactory).not.toHaveBeenCalled();
   });
 });

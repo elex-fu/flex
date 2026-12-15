@@ -11,7 +11,9 @@ import { providerConfigurationFingerprint } from "../lifecycle/host-activation-l
 import type { NativeBoundaryProof } from "../lifecycle/native-boundary-proof.js";
 import { nativeStopContractId } from "../lifecycle/managed-stop-contract.js";
 import { HostManagedRuntime } from "../provider/native-runtime-factory.js";
-import { ManagedRuntimeController, type PreparedNativeRuntime } from "../provider/managed-runtime.js";
+import { ManagedRuntimeController, PRODUCER_STOP_DEADLINE_MS, type PreparedNativeRuntime } from "../provider/managed-runtime.js";
+import { restrictedEnvironment as claudeEnvironment } from "../claude/adapter.js";
+import { hasValidProcessStop } from "../lifecycle/managed-process-evidence.js";
 import type { DispatchContext } from "../provider/types.js";
 import type { ProviderInstanceRecord, ProviderConfiguration } from "../storage/catalog-store.js";
 import type { SqliteStore } from "../storage/db.js";
@@ -68,7 +70,7 @@ export function composeCompatibilityCandidateArtifact(input: {
   });
 }
 
-/** Honest label of the credential path the spawned CLI would actually use; never a guess that a credential works. */
+/** Fast local hints; an unrecognized credential store needs the managed CLI query below. */
 export function observeCompatibilityAuthMode(provider: "claude" | "codex"): "unknown" | "signed_in" | "api_key" {
   if (provider === "claude") {
     // restrictedEnvironment passes exactly these two through to the child.
@@ -87,6 +89,29 @@ export function observeCompatibilityAuthMode(provider: "claude" | "codex"): "unk
   if (process.env.OPENAI_API_KEY !== undefined && process.env.OPENAI_API_KEY !== "") return "api_key";
   try { if (statSync(join(process.env.CODEX_HOME ?? join(homedir(), ".codex"), "auth.json")).isFile()) return "signed_in"; } catch { /* no stored login */ }
   return "unknown";
+}
+
+async function observeManagedClaudeLogin(runtime: PreparedNativeRuntime, record: ProviderInstanceRecord, workspace: string, assert: () => void): Promise<"unknown" | "signed_in" | "api_key"> {
+  let result: "unknown" | "signed_in" | "api_key" = "unknown";
+  try {
+    assert();
+    const child = runtime.spawn({ command: record.executable, args: ["auth", "status"], cwd: workspace,
+      env: claudeEnvironment(record.config.environment), stdio: ["ignore", "pipe", "pipe"] });
+    if (!child.stdout || !child.stderr) return "unknown";
+    const chunks: Buffer[] = []; let bytes = 0;
+    child.stdout.on("data", (value: Buffer) => { bytes += value.length; if (bytes <= 16_384) chunks.push(value); });
+    child.stderr.resume();
+    const exit = await child.waitForExit(8_000);
+    if (exit?.code === 0 && bytes <= 16_384) {
+      const status = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { loggedIn?: unknown; authMethod?: unknown };
+      if (status.loggedIn === true) result = status.authMethod === "oauth_token" ? "signed_in" : status.authMethod === "api_key" ? "api_key" : "unknown";
+    }
+  } catch { /* Only the enum is retained; malformed status is unknown. */ }
+  finally {
+    const stop = await runtime.closeAndWait(PRODUCER_STOP_DEADLINE_MS);
+    if (!stop.stopped || stop.records.some((process) => !hasValidProcessStop(process))) fail("COMPATIBILITY_AUTH_PROBE_STOP_UNVERIFIED");
+  }
+  return result;
 }
 
 /** Structural slice of the Host application the isolated run composes against. */
@@ -144,6 +169,7 @@ export function createIsolatedCompatibilityRun(options: IsolatedCompatibilityRun
   let scene: NativeHistorySceneBootstrap | undefined;
   let facts: ReturnType<typeof createCompatibilityRuntimeFacts> | undefined;
   let supervisionProof: NativeBoundaryProof | undefined;
+  let authMode: ReturnType<typeof observeCompatibilityAuthMode> = "unknown";
   let started = false;
   const resolveApplication = (): CompatibilityApplicationSlice => application ?? fail("COMPATIBILITY_APPLICATION_UNAVAILABLE");
   const providerRecord = (): ProviderInstanceRecord => resolveApplication().catalog.registry.resolve(resolveApplication().catalog.legacySessionId).providerInstance;
@@ -187,6 +213,13 @@ export function createIsolatedCompatibilityRun(options: IsolatedCompatibilityRun
       prepareVersionRuntime: () => controller.prepare(controller.inspectionContext()) });
     const artifact = await facts.probeVersion();
     assertCompleteCompatibilityArtifact(artifact);
+    authMode = observeCompatibilityAuthMode(options.provider);
+    if (options.provider === "claude" && authMode === "unknown") {
+      const assertAuth = () => probeAuthority!.assertAuthorized({ provider: "claude", operation: "auth status",
+        executable: measureRuntimeFile(record.executable), configFingerprint: providerConfigurationFingerprint(record), runtimeDigest: measuredHostBuildDigest() });
+      assertAuth();
+      authMode = await observeManagedClaudeLogin(await controller.prepare(controller.inspectionContext()), record, options.workspace, assertAuth);
+    }
     measured = artifact;
     return artifact;
   };
@@ -210,6 +243,6 @@ export function createIsolatedCompatibilityRun(options: IsolatedCompatibilityRun
     },
     compatibilityScene: () => scene,
     sceneVersion: () => typeof ticket.sceneVersion === "string" ? ticket.sceneVersion : undefined,
-    authMode: () => observeCompatibilityAuthMode(options.provider),
+    authMode: () => authMode,
   });
 }

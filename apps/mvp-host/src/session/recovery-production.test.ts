@@ -8,11 +8,13 @@ import { generateHostIdentity, publicHostIdentity, type HostIdentityFileV1 } fro
 import { writePrivateFile } from "../operations/operation-files.js";
 import {
   CompatibilityEvidenceRecorder,
+  COMPATIBILITY_EVIDENCE_MAX_AGE_MS,
   compatibilityEvidenceArtifactDigest,
+  loadTrustedCompatibilityEvidence,
   readCompatibilityEvidence,
   type NativeCompatibilityEvidence,
 } from "../diagnostics/compatibility-evidence.js";
-import { importCompatibilityRun, authorizeCompatibilityRun } from "../diagnostics/compatibility-import.js";
+import { COMPATIBILITY_AUTHORIZATION_TTL_MS, importCompatibilityRun, authorizeCompatibilityRun } from "../diagnostics/compatibility-import.js";
 import { COMPATIBILITY_SCENE_VERSION } from "../diagnostics/compatibility-readiness.js";
 import { signCompatibilityPayload } from "../diagnostics/compatibility-integrity.js";
 import { providerConfigurationFingerprint } from "../lifecycle/host-activation-load.js";
@@ -253,8 +255,30 @@ describe("production recovery chain: scene run, import, destination host", () =>
         endorsementPath: join(root, "trimmed-endorsement.json"), evidenceLogPath: join(root, "trimmed-imported.jsonl"),
       })).rejects.toMatchObject({ code: "COMPATIBILITY_SCENE_INCOMPLETE" });
 
+      // Ten signed Turns are still insufficient for an interactive ticket.
+      const interactive = "flyx-c7-interactive-v1";
+      const interactiveAuthorization = authorizeCompatibilityRun(destination, { ...authorization, sceneVersion: interactive, now: Date.parse(ticketIssuedAt) });
+      const interactiveReadinessPath = join(root, "interactive-readiness.json");
+      const interactiveLogPath = join(root, "interactive-evidence.jsonl");
+      const { signature: _signature, digest: _digest, host: _host, ...readinessBody } = readiness;
+      await writePrivateFile(interactiveReadinessPath, JSON.stringify(signCompatibilityPayload({ ...readinessBody, sceneVersion: interactive }, source)));
+      await writePrivateFile(interactiveLogPath, sourceLines.map((line) => {
+        const { signature: _signature, digest: _digest, host: _host, ...record } = JSON.parse(line) as Record<string, unknown>;
+        return JSON.stringify(signCompatibilityPayload({ ...record, sceneVersion: interactive }, source));
+      }).join("\n") + "\n");
+      await expect(importCompatibilityRun({ destination, authorization: interactiveAuthorization, readinessPath: interactiveReadinessPath,
+        evidencePath: interactiveLogPath, endorsementPath: join(root, "interactive-endorsement.json"),
+      })).rejects.toMatchObject({ code: "COMPATIBILITY_SCENE_INCOMPLETE" });
+
       // --- Import the verified scene into the destination host.
       await importCompatibilityRun({ destination, authorization, readinessPath, evidencePath: sceneLogPath, endorsementPath, evidenceLogPath: importedLogPath });
+      const ticketExpiry = Date.parse(ticketIssuedAt) + COMPATIBILITY_AUTHORIZATION_TTL_MS;
+      const evidenceExpiry = Date.parse(ticketIssuedAt) + COMPATIBILITY_EVIDENCE_MAX_AGE_MS;
+      const trust = { destination: publicHostIdentity(destination), endorsementPath };
+      expect(loadTrustedCompatibilityEvidence(importedLogPath, undefined, { ...trust, now: ticketExpiry + 1 })).toHaveLength(11);
+      expect(loadTrustedCompatibilityEvidence(importedLogPath, undefined, { ...trust, now: evidenceExpiry })).toHaveLength(0);
+      await expect(importCompatibilityRun({ destination, authorization, readinessPath, evidencePath: sceneLogPath, endorsementPath, now: ticketExpiry }))
+        .rejects.toMatchObject({ code: "COMPATIBILITY_AUTHORIZATION_INVALID" });
       const imported = readCompatibilityEvidence(importedLogPath);
       expect(imported.available).toBe(true);
       expect(imported.entries).toHaveLength(11);

@@ -18,11 +18,12 @@ import { CheckpointStore } from "./checkpoint-store.js";
 import { inspectManagedNativeRevertExecution, HostManagedNativeRevertPort, MANAGED_NATIVE_REVERT_BOUNDARY_VERSION } from "./managed-native-revert-port.js";
 import { ClaudeNativeRevertDriver, CodexNativeRevertDriver, NATIVE_REVERT_DRIVER_VERSION, ProviderNativeRevertDriver, type NativeRevertHandle, type TrustedNativeRevertCapability } from "./native-revert-drivers.js";
 import { checkpointNativeHandleResolver, createNativeCheckpointAnchorCapture } from "./native-revert-anchors.js";
-import type { NativeRevertMutation, NativeRevertMutationJournal } from "./native-revert-drivers.js";
-import { randomUUID } from "node:crypto";
+import type { NativeRevertDispatchAuthority, NativeRevertMutation, NativeRevertMutationJournal, NativeRevertReadScope } from "./native-revert-drivers.js";
 import type { CheckpointServiceOptions } from "./checkpoint-service.js";
 import type { RevertOperation } from "./revert-types.js";
 import type { HostRevertPorts } from "./host-checkpoints.js";
+import { RevertStore } from "./revert-store.js";
+import { CheckpointError, type CheckpointContext } from "./types.js";
 
 export type ProductionNativeRevertOptions = Readonly<{
   store: SqliteStore;
@@ -42,6 +43,10 @@ export type ProductionNativeRevert = {
 type ManagedRow = { id: string; state: string; pid: number | null; process_group: number | null; identity_json: string | null; boundary_json: string | null; launch_digest: string | null; proof_json: string | null };
 
 const IDLE = "idle";
+
+function sameNativeBinding(a: Pick<NativeRevertHandle, "provider" | "providerInstanceId" | "workspaceId" | "nativeSessionId">, b: SessionNativeHandle | NativeRevertHandle | undefined): boolean {
+  return !!b && a.provider === b.provider && a.providerInstanceId === b.providerInstanceId && a.workspaceId === b.workspaceId && a.nativeSessionId === b.nativeSessionId;
+}
 
 function rowProven(row: ManagedRow): boolean {
   if (row.state === "not_spawned" && row.pid === null) return true;
@@ -64,22 +69,16 @@ function rowProven(row: ManagedRow): boolean {
 export function createProductionNativeRevert(options: ProductionNativeRevertOptions): ProductionNativeRevert | undefined {
   const { store, owner, catalog, views } = options;
   const db = store.db;
+  const revertStore = new RevertStore(db);
   const providerRecords = catalog.catalog.providers().filter((record) => (record.provider === "codex" || record.provider === "claude") && record.executable);
   if (!providerRecords.some((record) => record.provider === "codex") && !providerRecords.some((record) => record.provider === "claude")) return undefined;
   const codexExecutable = providerRecords.find((record) => record.provider === "codex")?.executable;
 
-  /** Session resource for a canonical native binding, from live catalog rows only. */
-  const resolveByBinding = (binding: SessionNativeHandle) => {
-    const session = catalog.catalog.allSessions().find((candidate) => candidate.nativeHandle
-      && candidate.nativeHandle.provider === binding.provider && candidate.nativeHandle.providerInstanceId === binding.providerInstanceId
-      && candidate.nativeHandle.workspaceId === binding.workspaceId && candidate.nativeHandle.nativeSessionId === binding.nativeSessionId);
-    if (!session?.nativeHandle) return undefined;
-    try { return catalog.registry.resolve(session.sessionId); } catch { return undefined; }
-  };
-
-  const currentHandle = (binding: SessionNativeHandle): NativeRevertHandle | undefined => {
-    const target = resolveByBinding(binding);
-    if (!target || !target.workspace.worktreeRoot || target.providerInstance.verification.state !== "verified" || !target.providerInstance.verification.runtimeVersion) return undefined;
+  /** An adopted native handle may appear in more than one Session's history. */
+  const currentHandle = (binding: SessionNativeHandle, sessionId: string): NativeRevertHandle | undefined => {
+    let target;
+    try { target = catalog.registry.resolve(sessionId); } catch { return undefined; }
+    if (!sameNativeBinding(binding, target.session.nativeHandle) || !target.workspace.worktreeRoot || target.providerInstance.verification.state !== "verified" || !target.providerInstance.verification.runtimeVersion) return undefined;
     const manifest = options.manifestSource.verifiedManifestForInstance(binding.provider, binding.providerInstanceId, target.session.sessionId);
     if (!manifest || !manifest.verifiedVersions.includes(target.providerInstance.verification.runtimeVersion!)) return undefined;
     return {
@@ -90,14 +89,34 @@ export function createProductionNativeRevert(options: ProductionNativeRevertOpti
     };
   };
 
-  /** Original attempt context is reproducible after owner restart from the persisted operation row. */
-  const dispatchContextForOperation = (mutation: NativeRevertMutation): DispatchContext => {
-    const row = db.prepare("SELECT operation_json FROM checkpoint_revert_operations WHERE operation_id=?").get(mutation.operationId) as { operation_json: string } | undefined;
-    if (!row) throw new Error("NATIVE_REVERT_OPERATION_UNAVAILABLE");
-    const operation = JSON.parse(row.operation_json) as RevertOperation;
-    const command = operation.commands.find((entry) => entry.dispatchContext.flyxTurnId === mutation.operationId && entry.dispatchContext.attemptId === mutation.requestId);
-    if (!command) throw new Error("NATIVE_REVERT_OPERATION_UNAVAILABLE");
-    return structuredClone(command.dispatchContext);
+  const assertOperationLease = (operation: RevertOperation, handle: NativeRevertHandle) => {
+    const host = catalog.registry.loaded(operation.sessionId);
+    const lease = host instanceof SessionOrchestrator ? host.workspaceLease : undefined;
+    if (!lease || handle.workspaceId !== operation.workspaceId || lease.workspace !== handle.workspacePath || lease.operationId !== operation.lease.leaseId || operation.lease.generation !== owner.generation) {
+      throw new CheckpointError("WORKSPACE_LEASE_STALE", "Native history access requires the operation's current checkout lease");
+    }
+    lease.assertActive();
+  };
+  const assertReadScope = (handle: NativeRevertHandle, scope: NativeRevertReadScope): void => {
+    const sessionId = typeof handle.sessionId === "string" ? handle.sessionId : undefined;
+    const operationId = scope.kind === "safety" ? handle.captureContext?.flyxTurnId : scope.operationId;
+    if (!sessionId || !operationId) throw new CheckpointError("NATIVE_REVERT_CONTEXT_INVALID", "Scoped read has no original Session operation");
+    const operation = revertStore.require(operationId, sessionId);
+    revertStore.assertGate(operation);
+    assertOperationLease(operation, handle);
+    const original = SessionNativeHandleSchema.parse(operation.plan.nativeHandle);
+    const step = operation.steps.find((entry) => entry.kind === (scope.kind === "safety" ? "safety_capture" : "provider"));
+    const attempt = step?.attempts.at(-1);
+    if (scope.kind === "safety") {
+      const capture = handle.captureContext!;
+      const command = operation.commands.at(-1);
+      if (operation.status === "running" && step?.state === "dispatching" && attempt?.state === "dispatching" && command &&
+        capture.sessionId === sessionId && capture.attemptId === operation.commands[0]?.attemptId && capture.runtimeId === command.dispatchContext.runtimeId &&
+        capture.runtimeGeneration === command.dispatchContext.runtimeGeneration && bindingDigest(scope.lease) === bindingDigest(operation.lease) && sameNativeBinding(handle, original)) return;
+    } else if (step?.request?.requestId === scope.requestId && attempt?.request?.requestId === scope.requestId &&
+      bindingDigest(step.request) === scope.requestDigest && bindingDigest(attempt.request) === scope.requestDigest &&
+      (sameNativeBinding(handle, original) || sameNativeBinding(handle, attempt.nativeMutation?.receipt?.nativeHandle))) return;
+    throw new CheckpointError("NATIVE_REVERT_CONTEXT_INVALID", "Scoped read does not match the exact original revert step");
   };
 
   const sessionRows = (sessionId: string): ManagedRow[] => db.prepare(`SELECT p.id,p.state,p.pid,p.process_group,i.identity_json,b.proof_json AS boundary_json,b.launch_digest,s.proof_json FROM managed_processes p
@@ -106,12 +125,13 @@ export function createProductionNativeRevert(options: ProductionNativeRevertOpti
     LEFT JOIN managed_process_stop_proofs s ON s.process_id=p.id
     WHERE p.session_id=? ORDER BY p.id`).all(sessionId) as ManagedRow[];
   /** Original native producers only; a queued, not-yet-invoked Turn is allowed. */
-  const nativeState = (handle: NativeRevertHandle): { quiescent: boolean; pendingRequest: boolean } => {
+  const nativeState = (handle: NativeRevertHandle, scope?: NativeRevertReadScope): { quiescent: boolean; pendingRequest: boolean } => {
     const sessionId = typeof handle.sessionId === "string" ? handle.sessionId : undefined;
     if (!sessionId) return { quiescent: false, pendingRequest: true };
     const rows = sessionRows(sessionId);
     const session = db.prepare("SELECT recovery_state FROM sessions WHERE id=?").get(sessionId) as { recovery_state: string } | undefined;
-    const quiescent = Boolean(session && session.recovery_state === IDLE && rows.every(rowProven));
+    if (scope) assertReadScope(handle, scope);
+    const quiescent = Boolean(session && (scope ? session.recovery_state === "blocked" : session.recovery_state === IDLE) && rows.every(rowProven));
     return { quiescent, pendingRequest: !quiescent };
   };
   const proveQuiescence = async (operation: RevertOperation): Promise<{ proven: boolean; proofId: string }> => {
@@ -121,8 +141,8 @@ export function createProductionNativeRevert(options: ProductionNativeRevertOpti
     // exactly the journal rows rowProven proves stopped; recovery inspection and
     // rollback evidence must therefore stay available while blocked. Requiring
     // `idle` here would make recovery inspection permanently unavailable after
-    // precisely the blocked restore that needs it. Admission (nativeState) stays
-    // idle-only; this predicate only certifies the stop proof.
+    // precisely the blocked restore that needs it. Native reads while blocked
+    // additionally require the exact operation scope and checkout lease.
     return { proven: Boolean(session && (session.recovery_state === IDLE || session.recovery_state === "blocked") && rows.every(rowProven)), proofId: bindingDigest({ rows }) };
   };
 
@@ -148,15 +168,7 @@ export function createProductionNativeRevert(options: ProductionNativeRevertOpti
     return controllers.get(key)!.prepare(context);
   };
 
-  const assertCurrent = (handle: NativeRevertHandle, mutation?: NativeRevertMutation): void => {
-    owner.assertActive(); store.assertWriterOwner();
-    if (mutation) {
-      const row = db.prepare("SELECT operation_json FROM checkpoint_revert_operations WHERE operation_id=?").get(mutation.operationId) as { operation_json: string } | undefined;
-      if (!row) throw new Error("NATIVE_REVERT_OPERATION_UNAVAILABLE");
-    }
-  };
-  const contextFor = (handle: NativeRevertHandle, mutation?: NativeRevertMutation): DispatchContext => {
-    if (mutation) return dispatchContextForOperation(mutation);
+  const readContextFor = (handle: NativeRevertHandle): DispatchContext => {
     if (handle.captureContext) return structuredClone(handle.captureContext);
     const sessionId = typeof handle.sessionId === "string" ? handle.sessionId : undefined;
     if (!sessionId) throw new Error("NATIVE_REVERT_CONTEXT_INVALID");
@@ -169,13 +181,25 @@ export function createProductionNativeRevert(options: ProductionNativeRevertOpti
   };
 
   /** The mutation journal is owned by the RevertService; each instance binds a fresh port to it. */
-  const buildPort = (journal: NativeRevertMutationJournal) => new HostManagedNativeRevertPort({
+  const buildPort = (journal: NativeRevertMutationJournal, authority?: NativeRevertDispatchAuthority) => new HostManagedNativeRevertPort({
     // The per-session runtime is selected from the exact dispatch context; the
     // static controller is never used because prepareRuntime is always present.
     runtime: {},
     journal,
-    contextFor,
-    assertCurrent,
+    contextFor: (handle, mutation) => {
+      if (!mutation) return readContextFor(handle);
+      if (!authority) throw new CheckpointError("NATIVE_REVERT_CONTEXT_INVALID", "Native mutation requires the owning journal");
+      return authority.contextFor(mutation);
+    },
+    assertCurrent: (handle, mutation, scope) => {
+      owner.assertActive(); store.assertWriterOwner();
+      if (scope) assertReadScope(handle, scope);
+      if (!mutation) return;
+      if (!authority) throw new CheckpointError("NATIVE_REVERT_CONTEXT_INVALID", "Native mutation requires the owning journal");
+      authority.assertDispatch(mutation);
+      const context = authority.contextFor(mutation);
+      assertOperationLease(revertStore.require(mutation.operationId, context.sessionId), handle);
+    },
     nativeState,
     inspectExecution: (context) => inspectManagedNativeRevertExecution(db, context),
     // The per-session managed runtime is prepared from the exact dispatch
@@ -212,8 +236,8 @@ export function createProductionNativeRevert(options: ProductionNativeRevertOpti
       if (!(host instanceof SessionOrchestrator)) throw new Error("CHECKPOINT_RUNTIME_UNAVAILABLE");
       return { hostOwnerId: owner.ownerId, hostOwnerGeneration: owner.generation, sessionId: context.sessionId, flyxTurnId: operationId, runtimeId: host.runtimeId, runtimeGeneration: context.runtimeGeneration, attemptId };
     },
-    nativeFactory: (journal) => {
-      const port = buildPort(journal);
+    nativeFactory: (journal, authority) => {
+      const port = buildPort(journal, authority);
       return new ProviderNativeRevertDriver({
         ...(codexExecutable ? { codex: new CodexNativeRevertDriver({ resolveHandle, capability, port, journal, ...(options.now ? { now: options.now } : {}) }) } : {}),
         claude: new ClaudeNativeRevertDriver({ resolveHandle, capability, port, journal, ...(options.now ? { now: options.now } : {}) }),
@@ -228,6 +252,12 @@ export function createProductionNativeRevert(options: ProductionNativeRevertOpti
       return { epoch: input.epoch, nativeHandleBinding: bindingDigest(nativeHandle) };
     },
     assertRestoreWriteReady: (transaction) => { owner.assertActive(); store.assertWriterOwner(); assertRestoreWriteReady(transaction); },
+    canOfferNativeRevert: () => catalog.catalog.providers().some((record) => {
+      if (record.state !== "configured" || record.verification.state !== "verified" || !record.verification.runtimeVersion
+        || record.provider === "codex" && !codexExecutable) return false;
+      const manifest = options.manifestSource.verifiedManifestForInstance(record.provider, record.providerInstanceId);
+      return manifest?.verifiedVersions.includes(record.verification.runtimeVersion) === true;
+    }),
     verifiedNativeCapabilities: async (sessionId) => {
       const target = catalog.registry.resolve(sessionId);
       const handle = target.session.nativeHandle;
@@ -238,8 +268,8 @@ export function createProductionNativeRevert(options: ProductionNativeRevertOpti
     },
   };
 
-  const metadataFor = (binding: SessionNativeHandle, context: { sessionId: string; turnId?: string; attemptId?: string; runtimeGeneration: number }): NativeRevertHandle | undefined => {
-    const current = currentHandle(binding);
+  const metadataFor = (binding: SessionNativeHandle, context: CheckpointContext): NativeRevertHandle | undefined => {
+    const current = currentHandle(binding, context.sessionId);
     if (!current) return undefined;
     if (context.turnId && context.attemptId) {
       const host = catalog.registry.loaded(context.sessionId);

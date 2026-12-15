@@ -30,6 +30,18 @@ export class WorkspaceLease {
     return this.acquireAt(options,workspace);
   }
 
+  /** A known live writer can finish normally. Retained or unverifiable ownership still requires recovery. */
+  static tryAcquireForTurn(options: Omit<WorkspaceLeaseOptions, "recovery">): WorkspaceLease | undefined {
+    assertCheckoutLockOrder();
+    assertHostOwner(options.owner);
+    const workspace = realpathSync(options.workspace);
+    try { return this.acquireAt(options, workspace, true); }
+    catch (error) {
+      if (error instanceof HostOwnershipError && error.code === "HOST_ALREADY_OWNED") return undefined;
+      throw error;
+    }
+  }
+
   /** Trusted local managed-record seam; RPC callers must never supply this path. */
   static acquireReserved(options: Omit<WorkspaceLeaseOptions,"workspace"> & {canonicalWorkspace:string}): WorkspaceLease {
     assertCheckoutLockOrder();
@@ -39,7 +51,7 @@ export class WorkspaceLease {
     return this.acquireAt({...options,workspace},workspace);
   }
 
-  private static acquireAt(options:WorkspaceLeaseOptions,workspace:string):WorkspaceLease {
+  private static acquireAt(options:WorkspaceLeaseOptions,workspace:string,classifyContention?:true):WorkspaceLease {
     const operationId = options.operationId ?? randomUUID();
     if (options.recovery && (options.recovery.proof.resourceKeys.length !== 1 || options.recovery.proof.resourceKeys[0] !== `workspace:${workspace}`)) {
       throw new HostOwnershipError("OWNER_RECOVERY_EVIDENCE_INVALID", "Recovery evidence belongs to a different checkout.");
@@ -51,6 +63,7 @@ export class WorkspaceLease {
       resourceKey: `workspace:${workspace}`, ownerId: options.owner.ownerId, ownerGeneration: options.owner.generation,
       purpose: `workspace:${operationId}`, inspector: options.inspector ?? new SystemProcessInspector(),
       ...(options.recovery ? { reclaimStale: true, recovery: options.recovery } : {}),
+      ...(classifyContention ? { classifyContention } : {}),
     });
     return new WorkspaceLease(lock, options.owner, workspace, operationId);
   }

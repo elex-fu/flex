@@ -13,7 +13,14 @@ export type ListWorkspacesResponse=z.infer<typeof ListWorkspacesResponseSchema>;
 export type ListProviderInstancesResponse=z.infer<typeof ListProviderInstancesResponseSchema>;
 export const SessionEventsV2RequestSchema=z.strictObject({sessionId:Id,afterSequence:z.number().int().nonnegative().default(0),limit:z.number().int().min(1).max(200).default(200),upTo:z.number().int().nonnegative().optional()});
 export const SessionDiffV2RequestSchema=z.strictObject({sessionId:Id});
-export const SessionExecutionResponseV2Schema=z.strictObject({sessionId:Id,turnId:Id.optional(),approvalId:Id.optional(),status:z.string().min(1).max(128),receipt:CatalogReceiptSchema}).refine((value)=>value.sessionId===value.receipt.targetSessionId,{message:"Receipt target differs from its Session"});
+export const SessionExecutionResponseV2Schema = z.strictObject({
+  sessionId: Id,
+  turnId: Id.optional(),
+  approvalId: Id.optional(),
+  status: z.string().min(1).max(128),
+  receipt: CatalogReceiptSchema,
+  reasonCode: z.string().regex(/^[A-Z0-9_]{1,96}$/).optional(),
+}).refine((value) => value.sessionId === value.receipt.targetSessionId, { message: "Receipt target differs from its Session" });
 export type SessionExecutionResponseV2=z.infer<typeof SessionExecutionResponseV2Schema>;
 
 /** Concrete method contract; actor identity comes only from authenticated context. */

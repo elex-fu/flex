@@ -67,6 +67,28 @@ describe("checkout leases", () => {
     expect(() => WorkspaceLease.acquire({ workspace: f.workspace, owner: f.second })).toThrow("Another Host");
   });
 
+  it("waits for a live Turn checkout and keeps exited, unverifiable, and retained ownership distinct", () => {
+    const f = fixture();
+    const lease = WorkspaceLease.acquire({ workspace: f.workspace, owner: f.first, operationId: "original-turn" });
+    leases.push(lease);
+    let state: "alive" | "unknown" | "exited" = "alive";
+    const inspector: ProcessInspector = {
+      currentIdentity: () => new SystemProcessInspector().currentIdentity(),
+      inspect: () => ({ state, reason: "deterministic-fixture" }),
+    };
+    const attempt = () => WorkspaceLease.tryAcquireForTurn({ workspace: join(f.root, "checkout-alias"), owner: f.second, inspector });
+    expect(attempt()).toBeUndefined();
+    state = "unknown";
+    expect(attempt).toThrow(expect.objectContaining({ code: "HOST_OWNER_UNKNOWN" }));
+    state = "exited";
+    expect(attempt).toThrow(expect.objectContaining({ code: "OWNER_RECOVERY_REQUIRED" }));
+    lease.assertActive();
+    lease.retain("original_provider_exit_unknown");
+    state = "alive";
+    expect(attempt).toThrow(expect.objectContaining({ code: "OWNER_RECOVERY_REQUIRED" }));
+    expect(() => lease.release()).toThrow("must remain in place");
+  });
+
   it("uses operation-bound evidence to clear a retained checkout while the Host remains alive", () => {
     const f = fixture();
     const lease = WorkspaceLease.acquire({ workspace: f.workspace, owner: f.first, operationId: "retained-turn" });

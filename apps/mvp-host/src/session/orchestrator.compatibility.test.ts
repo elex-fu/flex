@@ -13,9 +13,8 @@ afterEach(async () => {
   for (const value of open.splice(0)) { value.host.close(); value.outcome.release(complete); await Promise.resolve(); }
 });
 
-type RecorderMock = { afterCommittedNativeStop: ReturnType<typeof vi.fn<CommittedNativeStopRecorder["afterCommittedNativeStop"]>> };
-function recorderMock(impl: CommittedNativeStopRecorder["afterCommittedNativeStop"] = async () => {}): RecorderMock {
-  return { afterCommittedNativeStop: vi.fn(impl) };
+function recorderMock(impl: CommittedNativeStopRecorder["afterCommittedNativeStop"] = async () => {}) {
+  return { afterCommittedNativeStop: vi.fn(impl), afterVerifiedRecoveryInspection: vi.fn<CommittedNativeStopRecorder["afterVerifiedRecoveryInspection"]>(async () => {}) };
 }
 
 type Fixture = ReturnType<typeof setup>;

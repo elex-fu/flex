@@ -16,14 +16,17 @@ import {
   COMPATIBILITY_SCENE_BASIC_PROMPT,
   COMPATIBILITY_SCENE_INTERRUPT_PROMPT,
   COMPATIBILITY_SCENE_RESUME_PROMPT,
+  COMPATIBILITY_STEER_SCENE_VERSION,
 } from "./compatibility-scenes.js";
 
 const runId = "scenes-test-run";
 
 describe("compatibility scene registry", () => {
-  it("registers exactly the six designed scene sets", () => {
+  it("registers the authorized scene sets", () => {
     expect([...SCENE_REGISTRY.keys()].sort()).toEqual([
-      "flyx-c3-basic-v1", "flyx-c4-approval-v1", "flyx-c5-interrupt-v1", "flyx-c6-reconnect-v1", "flyx-c7-interactive-v1", "flyx-c8-resume-v1",
+      "flyx-c10-steer-v1",
+      "flyx-c3-basic-v1", "flyx-c4-approval-v1", "flyx-c5-interrupt-v1", "flyx-c6-reconnect-v1", "flyx-c7-interactive-v1", "flyx-c8-resume-v1", "flyx-c9-recovery-v1",
+      "flyx-c9-recovery-v2",
     ]);
     for (const [sceneVersion, segments] of SCENE_REGISTRY) {
       expect(sceneVersionForSegments(segments.map((segment) => segment.id))).toBe(sceneVersion);
@@ -62,6 +65,14 @@ describe("compatibility scene registry", () => {
     expect(sceneCapabilities("flyx-c8-resume-v1")).toEqual(["turn", "reconnect"]);
     expect(scenePrompts("flyx-c8-resume-v1")).toEqual([COMPATIBILITY_SCENE_BASIC_PROMPT, COMPATIBILITY_SCENE_RESUME_PROMPT]);
     expect(sceneSegmentForPrompt("flyx-c8-resume-v1", COMPATIBILITY_SCENE_RESUME_PROMPT)?.id).toBe("resume");
+  });
+
+  it("runs the existing approvals and steer under the same Codex scene", () => {
+    const segments = sceneSegments(COMPATIBILITY_STEER_SCENE_VERSION)!;
+    expect(segments.map((segment) => segment.id)).toEqual(["basic", "approval", "steer"]);
+    expect(segments[1]).toBe(sceneSegments("flyx-c4-approval-v1")![1]);
+    expect(sceneCommandCount(COMPATIBILITY_STEER_SCENE_VERSION)).toBe(13);
+    expect(sceneCapabilities(COMPATIBILITY_STEER_SCENE_VERSION)).toEqual(["turn", "approval", "steer"]);
   });
 
   it("emits distinct families per scene version and prompt per segment", () => {

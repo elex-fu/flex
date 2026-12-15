@@ -12,7 +12,8 @@ export type WorkspaceRecord = {
   kind: "local" | "worktree"; state: "active" | "needs_verification" | "disabled"; repositoryId: string;
   capabilities: string[]; registrationOperationId?: string; createdAt: string; updatedAt: string;
 };
-export type ProviderConfiguration = { model?: string; environment: Record<string,string>; sandboxRequired: true };
+export type ProviderEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
+export type ProviderConfiguration = { model?: string; effort?: ProviderEffort; turnTimeoutMs?: number; maxTurns?: number; maxBudgetUsd?: number; environment: Record<string,string>; sandboxRequired: true };
 export type ProviderVerification = { state: "unverified" | "verified" | "unsupported"; runtimeVersion?: string; capabilities: string[] };
 export type ProviderInstanceRecord = {
   providerInstanceId: string; provider: ProviderId; executable: string; config: ProviderConfiguration;

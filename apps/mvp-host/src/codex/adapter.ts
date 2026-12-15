@@ -18,6 +18,7 @@ import type { ProcessStopResult } from "../lifecycle/managed-process-registry.js
 import { sameDispatchContext } from "../provider/runtime-registry.js";
 import { dispatchContextForTurn, fenceAdapterEvent } from "../provider/types.js";
 import {
+  CodexAppServerRpcError,
   StdioAppServerClient,
   type AppServerClient,
   type AppServerClientFactory,
@@ -37,6 +38,7 @@ const MAX_OUTPUT_BYTES = 64 * 1024;
 const MAX_MESSAGE_BYTES = 1024 * 1024;
 const TURN_TIMEOUT_MS = 15 * 60 * 1000;
 const INTERRUPT_CONFIRM_TIMEOUT_MS = 5_000;
+const STEER_RPC_TIMEOUT_MS = 10_000;
 const MAX_DISCOVERED_INTEGRATIONS = 512;
 const MAX_TRACKED_REQUEST_IDS = 4096;
 const FORBIDDEN_ITEM_TYPES = new Set([
@@ -86,6 +88,7 @@ type PendingApproval = {
   rpcId: JsonRpcId;
   toolUseId: string;
 };
+type TokenCounts = { input: number; output: number; cached: number };
 
 type ActiveTurn = {
   turnId: string;
@@ -106,6 +109,10 @@ type ActiveTurn = {
   lastAssistantText: string;
   errors: string[];
   interruptRequested: boolean;
+  interruptReason?: string;
+  usageBaseline?: TokenCounts;
+  usageLatest?: TokenCounts;
+  usageInvalid?: boolean;
   terminal: boolean;
   terminalEvent?: AdapterEventPayload;
   timer?: NodeJS.Timeout;
@@ -133,6 +140,7 @@ export type CodexAdapterOptions = ManagedRuntimeOptions & {
 export class CodexAdapter implements ProviderAdapter {
   readonly provider = "codex" as const;
   readonly workspace: string;
+  private lastUsage: { threadId: string; counts: TokenCounts } | undefined;
   private readonly onEvent: AdapterEventHandler | undefined;
   private readonly executable: string;
   private readonly model: string | undefined;
@@ -174,6 +182,7 @@ export class CodexAdapter implements ProviderAdapter {
     this.environment = options.environment ? Object.freeze({ ...options.environment }) : undefined; restrictedEnvironment(this.environment);
     this.effort = options.effort ?? parseEffort(process.env.FLYX_CODEX_EFFORT);
     this.turnTimeoutMs = options.turnTimeoutMs ?? TURN_TIMEOUT_MS;
+    if (!Number.isSafeInteger(this.turnTimeoutMs) || this.turnTimeoutMs < 1 || this.turnTimeoutMs > 86_400_000) throw new Error("CODEX_TURN_TIMEOUT_INVALID");
     this.workspaceRealpathPromise = realpath(options.workspace);
     this.clientFactory = options.clientFactory;
     this.runtimes = new ManagedRuntimeController(options);
@@ -250,6 +259,7 @@ export class CodexAdapter implements ProviderAdapter {
     }
     try {
       active.threadId = await this.loadThread(client, resumeSessionId);
+      if (this.lastUsage?.threadId === active.threadId) active.usageBaseline = this.lastUsage.counts;
       if (this.client !== client) throw new Error("Codex app-server exited during thread preparation");
     } catch (error) {
       this.failStart(active, "thread_start_failed", error);
@@ -260,7 +270,7 @@ export class CodexAdapter implements ProviderAdapter {
       kind: "session_init",
       provider: this.provider,
       providerSessionId: active.threadId,
-      runtimeVersion: this.runtimeVersion,
+      runtimeVersion: client.reportedRuntimeVersion?.() ?? this.runtimeVersion,
       model: this.model ?? "configured-default",
       tools: ["commandExecution", "fileChange"],
     });
@@ -307,6 +317,8 @@ export class CodexAdapter implements ProviderAdapter {
     const active = this.active;
     if (!active) return "unavailable";
     if (active.terminal) return "already_terminal";
+    // A later explicit user stop takes precedence over the adapter's deadline.
+    if (!active.interruptReason || reason !== "turn_timeout") active.interruptReason = reason;
     if (!active.codexTurnId) await waitFor(() => active.codexTurnId !== undefined || active.terminal, 2_000);
     if (!active.codexTurnId || !this.client || active.terminal) return active.terminal ? "already_terminal" : "unavailable";
     active.interruptRequested = true;
@@ -359,6 +371,58 @@ export class CodexAdapter implements ProviderAdapter {
     if (result === "accepted" && active.codexTurnId) return { status: "delivered", evidence: { kind: "native-ack", sourceId: `${active.codexTurnId}:interrupt` } };
     return { status: "outcome_unknown", evidence: { kind: "unknown", reason: "INTERRUPT_DELIVERY_UNCONFIRMED" } };
   }
+  async steerTurn(context: DispatchContext, prompt: string): Promise<ProviderControlOutcome> {
+    const active = this.active;
+    const client = active?.client;
+    const nativeTurnId = active?.codexTurnId;
+    const threadId = active?.threadId;
+    const unavailable = (): ProviderControlOutcome => {
+      const terminal = this.lastNativeTerminal;
+      if (terminal && sameDispatchContext(terminal.context, context)) {
+        return { status: "already_terminal", evidence: terminal.evidence, error: "STEER_TURN_ENDED" };
+      }
+      return { status: "not_dispatched", evidence: { kind: "not-dispatched" }, error: "STEER_TARGET_UNAVAILABLE" };
+    };
+    if (!active || !client || !nativeTurnId || !threadId || !sameDispatchContext(active.context, context)) return unavailable();
+    if (!client.requestExisting) {
+      return { status: "not_dispatched", evidence: { kind: "not-dispatched" }, error: "STEER_UNSUPPORTED" };
+    }
+    let requestId: JsonRpcId | undefined;
+    try {
+      const result = await client.requestExisting<unknown>("turn/steer", {
+        threadId,
+        expectedTurnId: nativeTurnId,
+        input: [{ type: "text", text: prompt, text_elements: [] }],
+      }, STEER_RPC_TIMEOUT_MS, (id) => {
+        if (this.closing || this.callbacksSealed || this.active !== active || this.client !== client
+          || active.client !== client || active.terminal || active.interruptRequested
+          || active.threadId !== threadId || active.codexTurnId !== nativeTurnId || !sameDispatchContext(active.context, context)) {
+          throw new Error("STEER_TARGET_UNAVAILABLE");
+        }
+        requestId = id;
+      });
+      if (requestId === undefined) return unavailable();
+      if (!isRecord(result) || result.turnId !== nativeTurnId) {
+        return { status: "outcome_unknown", evidence: { kind: "unknown", reason: "STEER_ACK_MISMATCH" } };
+      }
+      return { status: "delivered", evidence: { kind: "native-ack", sourceId: `${nativeTurnId}:steer:${requestId}` } };
+    } catch (error) {
+      if (requestId === undefined) return unavailable();
+      if (error instanceof CodexAppServerRpcError) {
+        if (error.code === -32601) {
+          return { status: "not_dispatched", evidence: { kind: "not-dispatched" }, error: "STEER_UNSUPPORTED" };
+        }
+        if (error.code === -32600 && (error.rpcMessage === "no active turn to steer" || error.rpcMessage.startsWith("expected active turn id `"))) {
+          const outcome = unavailable();
+          return { ...outcome, error: "STEER_TURN_ENDED" };
+        }
+        if (error.code === -32600 || error.code === -32602) {
+          return { status: "not_dispatched", evidence: { kind: "not-dispatched" }, error: "STEER_NATIVE_REJECTED" };
+        }
+      }
+      return { status: "outcome_unknown", evidence: { kind: "unknown", reason: "STEER_OUTCOME_UNKNOWN" } };
+    }
+  }
   async closeTurnAndWait(context: DispatchContext, deadlineMs = PRODUCER_STOP_DEADLINE_MS): Promise<ProcessStopResult> {
     const active = this.active;
     if (active && sameDispatchContext(active.context, context) && active.client) await this.retireClient(active.client, deadlineMs, true);
@@ -398,7 +462,7 @@ export class CodexAdapter implements ProviderAdapter {
     };
     return { client: guarded, runtimeVersion };
   }
-  private retireClient(client: AppServerClient, deadlineMs = 5_000, hadActive = false): Promise<ProcessStopResult> {
+  private retireClient(client: AppServerClient, deadlineMs = PRODUCER_STOP_DEADLINE_MS, hadActive = false): Promise<ProcessStopResult> {
     const prior = this.clientStops.get(client); if (prior) return prior;
     const runtime = this.clientRuntimes.get(client);
     if (this.client === client) {
@@ -467,6 +531,7 @@ export class CodexAdapter implements ProviderAdapter {
       throw new Error(`CODEX_SECURITY_POLICY_FAILED: unexpected MCP server started (${unexpectedMcp})`);
     }
     this.loadedThreadId = thread.id;
+    if (!resumeSessionId) this.lastUsage = { threadId: thread.id, counts: { input: 0, output: 0, cached: 0 } };
     return thread.id;
   }
 
@@ -584,6 +649,17 @@ export class CodexAdapter implements ProviderAdapter {
       if (nativeTurnId !== active.codexTurnId) return;
     }
     if (method === "turn/started") return;
+    if (method === "thread/tokenUsage/updated") {
+      const total = isRecord(params.tokenUsage) && isRecord(params.tokenUsage.total) ? params.tokenUsage.total : undefined;
+      const counts = total && { input: total.inputTokens, output: total.outputTokens, cached: total.cachedInputTokens };
+      if (!counts || !Object.values(counts).every((n) => Number.isSafeInteger(n) && (n as number) >= 0) || (counts.cached as number) > (counts.input as number)) {
+        active.usageInvalid = true; return;
+      }
+      const previous = active.usageLatest ?? active.usageBaseline;
+      if (previous && Object.keys(previous).some((key) => (counts[key as keyof TokenCounts] as number) < previous[key as keyof TokenCounts])) active.usageInvalid = true;
+      active.usageLatest = counts as TokenCounts;
+      return;
+    }
     if (method === "item/agentMessage/delta") {
       const itemId = stringValue(params.itemId, `assistant-${active.turnId}`);
       const delta = stringValue(params.delta, "");
@@ -766,20 +842,25 @@ export class CodexAdapter implements ProviderAdapter {
     }
     const evidence = { kind: "native-terminal" as const, sourceId: `${active.threadId}:${active.codexTurnId}:${status}` };
     active.nativeTerminal = evidence;
+    const usage = this.turnUsage(active), reported = usage ? { usage } : {};
     if (status === "completed") {
       const result = active.lastAssistantText || "Codex turn completed";
-      this.emit(active, { kind: "turn_completed", result, costUsd: 0, numTurns: 1, terminalReason: status, terminalEvidence: evidence });
+      this.emit(active, { kind: "turn_completed", result, costUsd: 0, numTurns: 1, terminalReason: status, terminalEvidence: evidence, ...reported });
       this.finish(active, { status: "completed", providerSessionId: active.threadId, evidence });
       return;
     }
     if (status === "interrupted") {
-      this.emit(active, { kind: "turn_cancelled", reason: active.interruptRequested ? "interrupt_confirmed" : "codex_interrupted", terminalEvidence: evidence });
+      if (active.interruptReason === "turn_timeout") {
+        this.emit(active, { kind: "turn_failed", subtype: "turn_timeout", errors: ["Codex turn timed out"], terminalEvidence: evidence, ...reported });
+        this.finish(active, { status: "failed", providerSessionId: active.threadId, error: "Codex turn timed out", evidence }); return;
+      }
+      this.emit(active, { kind: "turn_cancelled", reason: active.interruptRequested ? "interrupt_confirmed" : "codex_interrupted", terminalEvidence: evidence, ...reported });
       this.finish(active, { status: "cancelled", providerSessionId: active.threadId, evidence });
       return;
     }
     const turnError = isRecord(turn.error) ? turn.error : {};
     const message = stringValue(turnError.message, active.errors.join("; ") || `Codex turn ended with status ${status}`);
-    this.emit(active, { kind: "turn_failed", subtype: stringValue(turnError.codexErrorInfo, "codex_failed"), errors: [truncate(message, MAX_OUTPUT_BYTES)], terminalReason: status, terminalEvidence: evidence });
+    this.emit(active, { kind: "turn_failed", subtype: stringValue(turnError.codexErrorInfo, "codex_failed"), errors: [truncate(message, MAX_OUTPUT_BYTES)], terminalReason: status, terminalEvidence: evidence, ...reported });
     this.finish(active, { status: "failed", providerSessionId: active.threadId, error: message, evidence });
   }
 
@@ -807,6 +888,9 @@ export class CodexAdapter implements ProviderAdapter {
     if (active.terminal) return;
     this.questionBridge.cancelTurn(active);
     active.terminal = true;
+    if (active.possibleDispatch) {
+      this.lastUsage = active.nativeTerminal && active.usageLatest && !active.usageInvalid ? { threadId: active.threadId, counts: active.usageLatest } : undefined;
+    }
     if (active.timer) clearTimeout(active.timer);
     if (active.interruptTimer) clearTimeout(active.interruptTimer);
     for (const [approvalId, pending] of active.pending) {
@@ -832,6 +916,10 @@ export class CodexAdapter implements ProviderAdapter {
       if (this.active === active) this.active = undefined;
       active.resolve(normalized);
     });
+  }
+  private turnUsage(active: ActiveTurn): TokenCounts | undefined {
+    if (!active.usageBaseline || !active.usageLatest || active.usageInvalid) return undefined;
+    return { input: active.usageLatest.input - active.usageBaseline.input, output: active.usageLatest.output - active.usageBaseline.output, cached: active.usageLatest.cached - active.usageBaseline.cached };
   }
 
   private deferCallback(active: ActiveTurn, callback: ActiveTurn["deferred"][number]): void {
@@ -932,7 +1020,8 @@ async function waitFor(predicate: () => boolean, timeoutMs: number): Promise<voi
 export function restrictedEnvironment(overrides?: Readonly<Record<string, string>>): NodeJS.ProcessEnv {
   const allowed = [
     "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TMP", "TEMP", "TERM",
-    "CODEX_HOME", "OPENAI_API_KEY", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR",
+    "CODEX_HOME", "OPENAI_API_KEY", "SSL_CERT_FILE", "SSL_CERT_DIR",
+    "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "all_proxy", "no_proxy",
   ];
   const result: NodeJS.ProcessEnv = {};
   for (const name of allowed) {

@@ -7,7 +7,8 @@ import { FROZEN_V10_SCHEMA } from "../../test-support/frozen-v10-schema.js";
 import { NativeTerminalReceiptError, NativeTerminalReceiptStore, type NativeTerminalReceipt } from "../native-receipt-store.js";
 import { applyExecutionActivationMigration } from "./011-execution-activation.js";
 import { applyNativeReceiptsMigration } from "./012-native-receipts.js";
-import { inspectSchema, SUPPORTED_SCHEMA_VERSION } from "./schema-version.js";
+import { inspectSchema } from "./schema-version.js";
+import { applyClaudeResultProjectionsMigration } from "./013-claude-result-projections.js";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -28,15 +29,14 @@ function seedV11(path: string): Database.Database {
 }
 
 describe("native receipts migration 012", () => {
-  it("upgrades a pinned v11 file to the current schema with the receipts table", () => {
+  it("upgrades a pinned v11 file to v12 with the receipts table", () => {
     const path = fixture();
     const db = seedV11(path);
     try {
       applyNativeReceiptsMigration(db, timestamp);
-      expect(inspectSchema(db).version).toBe(SUPPORTED_SCHEMA_VERSION);
-      expect(SUPPORTED_SCHEMA_VERSION).toBe(12);
+      expect(inspectSchema(db).version).toBe(12);
       expect(db.prepare("SELECT version FROM schema_migrations ORDER BY version").all())
-        .toEqual(Array.from({ length: SUPPORTED_SCHEMA_VERSION }, (_, index) => ({ version: index + 1 })));
+        .toEqual(Array.from({ length: 12 }, (_, index) => ({ version: index + 1 })));
       expect(db.prepare("SELECT applied_at FROM schema_migrations WHERE version=12").get()).toEqual({ applied_at: timestamp });
       expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
       // Idempotent re-run validates instead of rewriting.
@@ -72,6 +72,7 @@ describe("native terminal receipt store", () => {
     const path = fixture();
     const db = seedV11(path);
     applyNativeReceiptsMigration(db, timestamp);
+    applyClaudeResultProjectionsMigration(db);
     return { db, receipts: new NativeTerminalReceiptStore(db) };
   }
   const receipt = (overrides?: Partial<NativeTerminalReceipt>): NativeTerminalReceipt => ({
@@ -96,6 +97,19 @@ describe("native terminal receipt store", () => {
     try {
       receipts.record(receipt({ interruptAcknowledged: true }), timestamp);
       expect(receipts.find("session-1", "turn-1", "attempt-1")?.interruptAcknowledged).toBe(true);
+    } finally { db.close(); }
+  });
+
+  it("stores a terminal projection with the first original receipt, never backfills an older one", () => {
+    const { db, receipts } = store();
+    try {
+      receipts.record(receipt());
+      const projected = { assistantUuid: "assistant-uuid", status: "completed" } as const;
+      receipts.record(receipt({ claudeResult: projected }));
+      expect(receipts.find("session-1", "turn-1", "attempt-1")?.claudeResult).toBeUndefined();
+      receipts.record(receipt({ attemptId: "attempt-2", claudeResult: projected }));
+      expect(receipts.find("session-1", "turn-1", "attempt-2")?.claudeResult).toEqual(projected);
+      expect(inspectSchema(db).version).toBe(13);
     } finally { db.close(); }
   });
 

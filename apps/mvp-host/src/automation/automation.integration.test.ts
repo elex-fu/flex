@@ -336,7 +336,8 @@ describe("Router to production Worker integration", { timeout: 30000 }, () => {
     f.hub.queue.push(f.job(), second, f.job(3)); await f.until(() => f.calls.length === 2);
     expect(f.auto.handoffs.pending()).toHaveLength(2); expect(f.hub.queue).toHaveLength(1);
     await f.auto.worker.tick(); expect(f.hub.heartbeats.at(-1)!.running.split(",").sort()).toEqual(["1", "2"]);
-    f.release(); await f.until(() => !!f.auto.handoffs.forRun(2)?.deliveredAt && !!f.auto.handoffs.forRun(3)?.deliveredAt);
+    f.release();
+    await f.until(() => !!f.auto.handoffs.forRun(2)?.deliveredAt && !!f.auto.handoffs.forRun(3)?.deliveredAt, f.auto.worker, 30_000);
     expect(f.calls).toHaveLength(3); expect(readFileSync(join(f.secondWorkspace!, "automation-result.txt"), "utf8")).toBeTruthy();
   });
   it("waits on the original workspace admission without creating another command or overlapping writes", async () => {

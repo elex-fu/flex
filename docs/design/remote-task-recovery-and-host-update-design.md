@@ -87,6 +87,25 @@ T3 Code 的 Shell 和 Thread 分流适合 Flyx 的长会话与多工作区界面
 
 [Host 目录订阅](../../apps/mvp-host/src/api/connection-gateway.ts) · [共享总览客户端](../../packages/client-core/src/session-overview.ts) · [Attention 读取](../host-attention.md)
 
+### 对照能力与开发顺序
+
+对照 T3 Code 的 `0e34fe98f2` 和 Paseo 的 `710851ccb`。T3 Code 的编排单元是 Environment 中的 Thread 和 Run。Paseo 的编排单元是已配对 Daemon 中的 Agent 和 Workspace。Flyx 的写入继续由目标 Host 管理，用 Session、Turn、Worktree 和命令回执关联运行。
+
+| 维度 | T3 Code | Paseo | Flyx 的取舍 |
+| --- | --- | --- | --- |
+| 会话目录 | Shell 快照与变化流，独立管理同步状态 | 同一过滤范围的 Agent 快照及增删更新 | 当前 Host 按变化行更新，连接换代后分页核对。 |
+| Thread 详情 | 订阅与缓存分别管理，按游标恢复 | Timeline 用 epoch 和序号补齐，按需读旧页 | 原 Session 通过 `session.openView` 打开，补测切换和回退后的游标一致性。 |
+| 运行中控制 | 按 Run 指定 steer、restart、queue 等意图 | 按 Agent 和当前轮执行，取消由 Provider 证据收口 | 保留显式的继续当前轮和排下一轮。队列提升到当前轮需要目标 Turn 和原生能力同时成立。 |
+| 子任务与工作区 | 子任务回传及跨 Environment 委派 | 子 Agent 可跟随父任务或脱离，保留其 Workspace | 同 Host 子任务绑定父 Turn、原队列和授权 Worktree，按原回执汇报结果。 |
+| 多 Host | 每个 Environment 有独立连接和授权，Peer 转发到目标 | App 维护多个 Daemon 的运行状态 | 从配对资料按 Host 聚合只读当前任务，打开时选择原 Host。 |
+| 手机接手 | 手机和桌面复用 Thread、审批、问题和 Provider 服务 | Expo 通知、设备可见性和冷启动路由 | 真机验收锁屏推送、双端先后审批、旧通知回原任务和原回执。 |
+| 崩溃恢复 | 持久化续接意图，等激活后恢复满足条件的 Run | 持久化 Agent 身份、工作区和历史，按需恢复 Provider 会话 | Host 先检查原进程、检查点和 Router 回执，证据不足时呈现原任务阻塞阶段。 |
+| Diff 与回退 | 检查点回退由服务端记录 | Workspace、工作树和 Timeline 位置用于会话操作 | 从同一 Revert 日志读分阶段结果，在手机补齐可执行阶段所需的证据和权限提示。 |
+| Provider 就绪 | 按实例暴露能力及账号入口 | Daemon 统一适配和公布 Provider 可用性 | 复用 `provider.list`、现有验证和激活状态，展示具体阻塞与受影响工作区。 |
+| Host 更新 | 稳定 Launcher 管理预检、试启动、提交及回旧版本 | 桌面管理 Daemon 运行和升级 | 当前可隔离演练备份及迁移。后续用现有维护所有权串联就绪、切换和重连后的候选确认。 |
+
+先用同一构建完成两端接手和崩溃恢复的真机验收。下一步按 Host 汇总活跃任务并展示 Provider 就绪阻塞。跨 Host 写入等目标 Host 能确认授权资源、精确执行身份和结果归属后，再沿用 Router Worker 派单和交付通道。
+
 ## 5. Host 更新预检
 
 1. **现有版本检查。** 取已有 Doctor 与执行 readiness 结果，确认 Host owner、是否有待审批／未知执行或未收尾的操作。运行中获取的摘要只作为观察，维护切换前使用现有 owner 和停止证据重新核对。

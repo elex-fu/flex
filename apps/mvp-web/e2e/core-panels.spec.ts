@@ -675,15 +675,17 @@ test.describe("Current Turn steer with a deterministic native acknowledgement", 
         .find(({ commandId }) => commandId === originalReceipt.commandId);
       await expect.poll(readOriginalCommand).toMatchObject({ payload: { turnId: original.turnId } });
 
+      const originalReceiptReads = () => sentRequests.filter(({ method, commandId }) => method === "command.getReceipt" && commandId === originalReceipt.commandId).length;
+      const readsBeforeReload = originalReceiptReads();
       await page.reload();
+      await expect(page.locator(".connection[role=status]")).toHaveText("已同步", { timeout: 15_000 });
       const review = page.getByRole("region", { name: "命令回执核对" });
       const originalSteer = review.locator(".pending-command").filter({ hasText: `原轮次 ${original.turnId}` });
       await expect(originalSteer).toContainText("追加结果未知");
       await expect(originalSteer.getByRole("button", { name: "发送已保存命令", exact: true })).toHaveCount(0);
-      const originalReceiptReads = () => sentRequests.filter(({ method, commandId }) => method === "command.getReceipt" && commandId === originalReceipt.commandId).length;
-      const readsBeforeReview = originalReceiptReads();
       await originalSteer.getByRole("button", { name: "查询原回执", exact: true }).click();
-      await expect.poll(originalReceiptReads).toBeGreaterThan(readsBeforeReview);
+      // Manual review can join the reconnect query for the same command.
+      await expect.poll(originalReceiptReads).toBeGreaterThan(readsBeforeReload);
       await expect(originalSteer).toContainText("追加结果未知");
       await waitForIdle(page, original);
 

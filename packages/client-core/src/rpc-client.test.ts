@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AttentionCapability, BOUNDED_CONTENT_CAPABILITY, RecoveryCapability, SESSION_CATALOG_CAPABILITY, INTERACTION_CAPABILITY, STRUCTURED_QUESTION_CAPABILITY, TIMELINE_PROJECTION_CAPABILITY, CHECKPOINT_DIFF_CAPABILITY, CHECKPOINT_REVERT_CAPABILITY, WORKTREE_CAPABILITY } from "@flyx/mvp-protocol";
+import { AttentionCapability, BOUNDED_CONTENT_CAPABILITY, RecoveryCapability, SESSION_CATALOG_CAPABILITY, SESSION_DIRECTORY_WATCH_CAPABILITY, INTERACTION_CAPABILITY, STRUCTURED_QUESTION_CAPABILITY, TIMELINE_PROJECTION_CAPABILITY, CHECKPOINT_DIFF_CAPABILITY, CHECKPOINT_REVERT_CAPABILITY, CHECKPOINT_REVERT_PROGRESS_CAPABILITY, WORKTREE_CAPABILITY, HOST_TURN_QUEUE_CAPABILITY, HOST_TURN_QUEUE_CONTROL_CAPABILITY, HOST_CHILD_TASK_CAPABILITY, TURN_INTERRUPT_TARGET_CAPABILITY } from "@flyx/mvp-protocol";
 import { ACCESS_RECEIPTS_CAPABILITY, RpcClient } from "./rpc-client.js";
 import { TestTransport } from "./test-support.js";
 
@@ -44,6 +44,39 @@ describe("generation-fenced RPC", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("delivers only negotiated directory hints from the active transport outside the Timeline", async () => {
+    const fingerprint = `sha256:${"a".repeat(64)}`;
+    const rpc = new RpcClient();
+    const first = new TestTransport(1);
+    const second = new TestTransport(2);
+    const changed = vi.fn();
+    const timeline = vi.fn();
+    const hint = { type: "session.directory.changed" };
+    rpc.onSessionDirectoryChanged(changed);
+    rpc.onEvent(timeline);
+
+    const activate = async (transport: TestTransport, capabilities: string[]) => {
+      rpc.bind(transport);
+      const hello = rpc.hello({ hostId: "host-a", fingerprint });
+      transport.emit({ type: "server.hello", hostId: "host-a", hostFingerprint: fingerprint, protocolVersion: 2, capabilities,
+        leaseId: "lease", heartbeatIntervalMs: 15_000, maxFrameBytes: 262_144 });
+      await hello;
+    };
+    await activate(first, []);
+    first.emit(hint);
+    await Promise.resolve();
+    expect(changed).not.toHaveBeenCalled();
+    await activate(second, [SESSION_DIRECTORY_WATCH_CAPABILITY]);
+    expect(second.sent[0]?.capabilities).toContain(SESSION_DIRECTORY_WATCH_CAPABILITY);
+    first.emit({ ...hint, transportGeneration: 2 });
+    second.emit({ ...hint, transportGeneration: 1 });
+    second.emit(hint);
+    await Promise.resolve();
+    expect(changed.mock.calls).toEqual([[2]]);
+    expect(timeline).not.toHaveBeenCalled();
+    rpc.unbind();
+  });
+
   it("rejects mismatched hello identity and propagates protocol authentication failure", async () => {
     const rpc = new RpcClient();
     const transport = new TestTransport(3);
@@ -69,6 +102,10 @@ describe("negotiated typed domain RPC", () => {
   it("saves an immutable hello for this transport and enforces its frame budget", async () => {
     const { rpc, transport, hello } = await negotiated(512);
     expect(transport.sent[0]?.capabilities).toEqual(expect.arrayContaining([TIMELINE_PROJECTION_CAPABILITY, BOUNDED_CONTENT_CAPABILITY, ACCESS_RECEIPTS_CAPABILITY, RecoveryCapability, SESSION_CATALOG_CAPABILITY, INTERACTION_CAPABILITY, STRUCTURED_QUESTION_CAPABILITY, AttentionCapability, CHECKPOINT_DIFF_CAPABILITY, CHECKPOINT_REVERT_CAPABILITY, WORKTREE_CAPABILITY, "host-execution-readiness-v1"]));
+    for (const capability of [HOST_TURN_QUEUE_CAPABILITY, HOST_TURN_QUEUE_CONTROL_CAPABILITY, HOST_CHILD_TASK_CAPABILITY, TURN_INTERRUPT_TARGET_CAPABILITY, CHECKPOINT_REVERT_PROGRESS_CAPABILITY]) {
+      expect(transport.sent[0]?.capabilities).toContain(capability);
+      expect(rpc.supports(capability)).toBe(false);
+    }
     for (const capability of [CHECKPOINT_DIFF_CAPABILITY, CHECKPOINT_REVERT_CAPABILITY, WORKTREE_CAPABILITY, "host-execution-readiness-v1"]) expect(rpc.supports(capability)).toBe(false);
     expect(rpc.supports(RecoveryCapability)).toBe(false); expect(rpc.supports(SESSION_CATALOG_CAPABILITY)).toBe(false); expect(rpc.supports(AttentionCapability)).toBe(false); expect(rpc.supports(INTERACTION_CAPABILITY)).toBe(false); expect(rpc.supports(STRUCTURED_QUESTION_CAPABILITY)).toBe(false);
     hello.capabilities.push("mutated"); rpc.getNegotiatedHello()!.capabilities.push("also-mutated");

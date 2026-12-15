@@ -6,10 +6,15 @@ function deferred<T = void>() { let resolve!: (value:T)=>void; const promise = n
 const key = {hostId:"host-a",sessionId:"session-a"};
 function fixture(store = new MemoryClientStore(), gate?:Promise<void>) {
   let next = 0, sends = 0; const payloads:unknown[] = [];
-  const client:DraftCommandClient = {store,async commandFromDraft<T>(_method:string,payload:unknown,draftKey:DraftKey,options:DraftCommandOptions) {
+  const client:DraftCommandClient = {store,supportsCapability:()=>true,async commandFromDraft<T>(method:string,payload:unknown,draftKey:DraftKey,options:DraftCommandOptions) {
     payloads.push(payload); await gate;
-    const command:PendingCommand = {commandId:"command-"+(++next),hostId:draftKey.hostId,method:"session.startTurn",payloadHash:"hash",payload,createdAt:new Date().toISOString(),state:"queued",dispatchState:"not_dispatched"};
-    await store.putCommandAndClearDraft(command,draftKey,options.draftUpdatedAt); options.onPersisted?.(command); sends++; return {turnId:"turn-a"} as T;
+    options.assertBeforeDispatch?.();
+    const command:PendingCommand = {commandId:options.commandId ?? "command-"+(++next),hostId:draftKey.hostId,method,payloadHash:"hash",payload,createdAt:new Date().toISOString(),state:"queued",dispatchState:"not_dispatched"};
+    await store.putCommandAndClearDraft(command,draftKey,options.draftUpdatedAt); options.onPersisted?.(command);
+    options.assertBeforeDispatch?.();
+    sends++;
+    return (method === "session.steerTurn" ? { sessionId: draftKey.sessionId, turnId: (payload as { turnId: string }).turnId, status: "delivered",
+      receipt: { commandId: command.commandId, targetSessionId: draftKey.sessionId, state: "completed" } } : { turnId: "turn-a" }) as T;
   }};
   let uuid = 0; const controller = new WebDraftController(() => "message-"+(++uuid));
   return {store,client,controller,payloads,sends:()=>sends};
@@ -66,4 +71,70 @@ test("failed local deletion preserves the buffer and permits later edits",async 
   const f = fixture(); await f.controller.select(key,f.client); f.controller.edit("keep on failed deletion"); await f.controller.flush();
   await assert.rejects(f.controller.forgetHost(key.hostId,async () => {throw new Error("delete failed");}),/delete failed/);
   assert.equal(f.controller.getState().text,"keep on failed deletion"); f.controller.edit("still editable"); await f.controller.flush(); assert.equal((await f.store.getDraft(key))?.text,"still editable");
+});
+
+test("queueing preserves edits made during permission validation and sends the original Session draft", async () => {
+  const f = fixture(), checking = deferred(), checked = deferred();
+  await f.controller.select(key, f.client);
+  f.controller.edit("queued task");
+  await f.controller.flush();
+  const messageId = (await f.store.getDraft(key))?.clientMessageId;
+  const submitting = f.controller.submit(true, { isCurrent: () => true, authorize: () => { checking.resolve(); return checked.promise; } });
+  await checking.promise;
+  f.controller.edit("next draft");
+  checked.resolve();
+  await submitting;
+  await f.controller.flush();
+  assert.deepEqual(f.payloads, [{ sessionId: key.sessionId, prompt: "queued task", clientMessageId: messageId }]);
+  assert.equal((await f.store.listCommands(key.hostId))[0]?.method, "session.queueTurn");
+  assert.equal((await f.store.getDraft(key))?.text, "next draft");
+});
+
+test("a changed transport before queue dispatch leaves the draft available", async () => {
+  const f = fixture();
+  await f.controller.select(key, f.client);
+  f.controller.edit("keep this prompt");
+  await assert.rejects(f.controller.submit(true, { isCurrent: () => false, authorize: async () => {} }), /DRAFT_SELECTION_CHANGED/);
+  assert.equal(f.sends(), 0);
+  assert.equal((await f.store.getDraft(key))?.text, "keep this prompt");
+});
+
+test("steer sends the original Turn and preserves newer draft edits", async () => {
+  const f = fixture(), checking = deferred(), checked = deferred();
+  await f.controller.select(key, f.client);
+  f.controller.edit("append to the running turn");
+  await f.controller.flush();
+  const clientMessageId = (await f.store.getDraft(key))?.clientMessageId;
+  const submitting = f.controller.submitSteer("original-turn", {
+    assertCurrent: () => {},
+    authorize: () => { checking.resolve(); return checked.promise; },
+  });
+  await checking.promise;
+  f.controller.edit("next draft");
+  checked.resolve();
+  await submitting;
+  await f.controller.flush();
+  assert.deepEqual(f.payloads, [{ sessionId: key.sessionId, turnId: "original-turn", prompt: "append to the running turn", clientMessageId }]);
+  assert.deepEqual((await f.store.listCommands(key.hostId)).map((command) => command.method), ["session.steerTurn"]);
+  assert.equal(f.controller.getState().text, "next draft");
+  assert.equal((await f.store.getDraft(key))?.text, "next draft");
+});
+
+test("steer checks the original target again before the draft leaves the composer", async () => {
+  const gate = deferred();
+  const f = fixture(new MemoryClientStore(), gate.promise);
+  await f.controller.select(key, f.client);
+  f.controller.edit("preserve my unsent prompt");
+  let current = true;
+  const submitting = f.controller.submitSteer("finished-turn", {
+    assertCurrent: () => { if (!current) throw new Error("original Turn ended"); },
+    authorize: async () => {},
+  });
+  while (f.payloads.length === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+  current = false;
+  gate.resolve();
+  await assert.rejects(submitting, /original Turn ended/);
+  assert.equal(f.sends(), 0);
+  assert.deepEqual(await f.store.listCommands(key.hostId), []);
+  assert.equal((await f.store.getDraft(key))?.text, "preserve my unsent prompt");
 });

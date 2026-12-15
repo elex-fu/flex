@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { CHECKPOINT_DIFF_CAPABILITY, CHECKPOINT_REVERT_CAPABILITY, type CheckpointDiffPage, type CheckpointPreviewPage, type CheckpointRevertOperation } from "@flyx/mvp-protocol";
+import { CHECKPOINT_DIFF_CAPABILITY, CHECKPOINT_REVERT_CAPABILITY, CHECKPOINT_REVERT_PROGRESS_CAPABILITY, type CheckpointDiffPage, type CheckpointPreviewPage, type CheckpointRevertOperation, type CheckpointRevertProgress } from "@flyx/mvp-protocol";
 import { CheckpointClient } from "./checkpoint-client.js";
 const digest = "a".repeat(64);
 const summary = (checkpointId: string) => ({ checkpointId, sessionId: "session-1", workspaceId: "workspace-1", phase: "preview" as const, status: "complete" as const, policyVersion: 1, capturedAt: "2026-10-15T00:00:00Z", samplingConsistency: "stable" as const, unsupportedCount: 0, warnings: [] });
@@ -40,5 +40,24 @@ describe("typed CheckpointClient boundary", () => {
     const recovery = { sessionId: "session-1", operationId: "operation-1", commandId: "recovery-command", evidenceId: "evidence-1", expectedSessionRevision: 8, confirmation: true as const };
     const rollback = fixture({ ...operation, operationId: "rollback-1", parentOperationId: "operation-1", mode: "workspaceRestore" }); expect((await rollback.client.rollbackToSafety(recovery)).parentOperationId).toBe("operation-1"); expect(rollback.request).toHaveBeenCalledWith("checkpoint.rollbackToSafety", recovery, recovery.commandId);
     const evidence = fixture({ evidenceId: "evidence-1", operationId: "operation-1", sessionId: "other", expectedSessionRevision: 8, operationRevision: 3, expiresAt: "2026-10-15T00:00:00Z", resumable: false, safetyRollbackAvailable: true }); await expect(evidence.client.inspectRevert({ sessionId: "session-1", operationId: "operation-1" })).rejects.toThrow("CHECKPOINT_RESPONSE_SCOPE_MISMATCH");
+  });
+  it("reads only the authorized revert progress and binds explicit reads to the original operation", async () => {
+    const target = { sessionId: "session-1", operationId: "operation-1" };
+    const progress: CheckpointRevertProgress = { ...target, mode: "revert", stage: "safety_captured", status: "blocked",
+      revision: 4, totalSteps: 3, appliedSteps: 1, errorCode: "REVERT_BLOCKED", recoveryRequired: true };
+    const response = { sessionId: target.sessionId, operation: progress };
+    const supported = [CHECKPOINT_REVERT_PROGRESS_CAPABILITY];
+    const f = fixture(response, supported);
+    await expect(f.client.getRevertProgress(target)).resolves.toEqual(response);
+    expect(f.request).toHaveBeenCalledWith("checkpoint.getRevertProgress", target);
+    await expect(f.client.getRevertProgress({ ...target, operationId: "other" })).rejects.toThrow("CHECKPOINT_RESPONSE_SCOPE_MISMATCH");
+    await expect(f.client.getRevertProgress({ sessionId: "other" })).rejects.toThrow("CHECKPOINT_RESPONSE_SCOPE_MISMATCH");
+    const empty = fixture({ sessionId: target.sessionId, operation: null }, supported);
+    await expect(empty.client.getRevertProgress({ sessionId: target.sessionId })).resolves.toEqual({ sessionId: target.sessionId, operation: null });
+    const leaked = fixture({ ...response, operation: { ...progress, actorId: "other-device" } }, supported);
+    await expect(leaked.client.getRevertProgress(target)).rejects.toBeDefined();
+    const old = fixture(response);
+    await expect(old.client.getRevertProgress(target)).rejects.toThrow("CHECKPOINT_CAPABILITY_REQUIRED");
+    expect(old.request).not.toHaveBeenCalled();
   });
 });

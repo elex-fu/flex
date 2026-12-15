@@ -1,10 +1,12 @@
 import {
-  CHECKPOINT_DIFF_CAPABILITY, CHECKPOINT_REVERT_CAPABILITY,
+  CHECKPOINT_DIFF_CAPABILITY, CHECKPOINT_REVERT_CAPABILITY, CHECKPOINT_REVERT_PROGRESS_CAPABILITY,
   CheckpointGetDiffSchema, CheckpointGetTurnDiffSchema, CheckpointGetSessionDiffSchema, CheckpointGetFileSchema,
   CheckpointDiffPageSchema, CheckpointDiffFileSchema, CheckpointPreviewRevertSchema, CheckpointGetPreviewSchema, CheckpointPreviewPageSchema,
   CheckpointExecuteRevertSchema, CheckpointWorkspaceRestoreSchema, CheckpointRevertOperationQuerySchema, CheckpointInspectRevertSchema,
   CheckpointResumeVerifiedSchema, CheckpointRollbackToSafetySchema, CheckpointRevertOperationSchema, CheckpointRevertEvidenceSchema,
+  CheckpointRevertProgressQuerySchema, CheckpointRevertProgressResponseSchema,
   type CheckpointDiffFile, type CheckpointDiffPage, type CheckpointPreviewPage, type CheckpointRevertOperation, type CheckpointRevertEvidence,
+  type CheckpointRevertProgressResponse,
 } from "@flyx/mvp-protocol";
 
 export interface CheckpointClientOptions {
@@ -19,6 +21,7 @@ export type CheckpointPreviewRequest = ReturnType<typeof CheckpointPreviewRevert
 export type CheckpointPreviewPageRequest = Omit<ReturnType<typeof CheckpointGetPreviewSchema.parse>, "limit"> & { limit?: number };
 export type CheckpointExecuteRequest = ReturnType<typeof CheckpointExecuteRevertSchema.parse>;
 export type CheckpointOperationRequest = ReturnType<typeof CheckpointRevertOperationQuerySchema.parse>;
+export type CheckpointProgressRequest = ReturnType<typeof CheckpointRevertProgressQuerySchema.parse>;
 export type CheckpointRecoveryRequest = ReturnType<typeof CheckpointResumeVerifiedSchema.parse>;
 
 /** Bind to the authenticated V2 Host RpcClient. Actor, paths, refs and leases never enter requests. */
@@ -65,6 +68,14 @@ export class CheckpointClient {
   async getRevertOperation(value: CheckpointOperationRequest): Promise<CheckpointRevertOperation> {
     const input = CheckpointRevertOperationQuerySchema.parse(value), result = this.operation(await this.request("checkpoint.getRevertOperation", input), input.sessionId);
     this.equal(result.operationId, input.operationId); return result;
+  }
+  async getRevertProgress(value: CheckpointProgressRequest): Promise<CheckpointRevertProgressResponse> {
+    const input = CheckpointRevertProgressQuerySchema.parse(value);
+    this.require(CHECKPOINT_REVERT_PROGRESS_CAPABILITY);
+    const result = CheckpointRevertProgressResponseSchema.parse(await this.options.request("checkpoint.getRevertProgress", input));
+    this.equal(result.sessionId, input.sessionId);
+    if (input.operationId && result.operation) this.equal(result.operation.operationId, input.operationId);
+    return result;
   }
   async inspectRevert(value: CheckpointOperationRequest): Promise<CheckpointRevertEvidence> {
     const input = CheckpointInspectRevertSchema.parse(value), result = CheckpointRevertEvidenceSchema.parse(await this.request("checkpoint.inspectRevert", input));

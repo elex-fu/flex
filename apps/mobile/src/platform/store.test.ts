@@ -1,11 +1,17 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ClientError, CommandOutbox, ReplicaCache } from "@flyx/client-core";
 import type { DeviceCredential, HostProfile, PendingCommand } from "@flyx/client-core";
+import { interactionReceiptStatus, nativeReceiptCommands, reviewNativeReceipt } from "../runtime/receipt-review";
 import { NativeClientStore, credentialKey } from "./store";
 import type { NativeDatabase, SecureCredentialBridge, SqlValue } from "./store";
 class SqlBridge implements NativeDatabase {
-  db = new DatabaseSync(":memory:"); fail: ((sql: string) => boolean) | undefined;
+  db: DatabaseSync;
+  fail: ((sql: string) => boolean) | undefined;
+  constructor(path = ":memory:") { this.db = new DatabaseSync(path); }
   async execAsync(sql: string) { this.db.exec(sql); }
   async runAsync(sql: string, ...params: SqlValue[]) { if (this.fail?.(sql)) throw new Error("disk full"); return { changes: Number(this.db.prepare(sql).run(...params).changes) }; }
   async getFirstAsync<T>(sql: string, ...params: SqlValue[]) { return this.db.prepare(sql).get(...params) as T | undefined ?? null; }
@@ -31,6 +37,46 @@ async function fixture() {
   return { sql, secure, store, credential };
 }
 describe("native two-store persistence", () => {
+  it("keeps the original approval in review after a cold reopen reconciles the lost reply", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "flyx-native-receipt-"));
+    const path = join(directory, "client.sqlite");
+    const secure = new SecureBridge();
+    const method = "interaction.respondApproval", commandId = "original-approval";
+    const payload = { sessionId: key.sessionId, interactionId: "interaction-a", expectedVersion: 0, action: "allow_once" };
+    try {
+      const first = await NativeClientStore.open(new SqlBridge(path), secure);
+      try {
+        const dispatch = vi.fn(async () => { throw new ClientError("CONNECTION_CLOSED", "Reply lost"); });
+        await expect(new CommandOutbox(first, key.hostId, dispatch).execute(method, payload, commandId)).rejects.toMatchObject({ code: "CONNECTION_CLOSED" });
+        expect(dispatch).toHaveBeenCalledExactlyOnceWith(method, payload, commandId);
+      } finally { await first.close(); }
+
+      const reopened = await NativeClientStore.open(new SqlBridge(path), secure);
+      try {
+        const response = { interactionId: payload.interactionId, version: 2, status: "confirmed", deliveryState: "native_confirmation" };
+        const read = vi.fn(async () => ({ found: true, commandId, method, state: "completed", response }));
+        const outbox = new CommandOutbox(reopened, key.hostId, read);
+        await outbox.reconcile();
+        const commands = await outbox.list();
+        const [checked] = nativeReceiptCommands(commands, key.hostId, key.sessionId);
+        expect(checked).toMatchObject({ commandId, state: "terminal", payload, result: response });
+        expect(nativeReceiptCommands(commands, key.hostId, "other-session")).toEqual([]);
+        expect(nativeReceiptCommands(commands, "other-host", key.sessionId)).toEqual([]);
+
+        const retrySynchronization = vi.fn(async () => {});
+        const reviewed = await reviewNativeReceipt({
+          getState: () => ({ connection: "online", sync: "synced", transportGeneration: 1, pairingRequired: false, profile }),
+          replica: { getState: () => ({ sessionId: key.sessionId, replicaGeneration: 1 }) },
+          queryCommandReceipt: (id) => outbox.queryReceipt(id),
+          retrySynchronization,
+        }, commandId, () => true);
+        expect(reviewed).toEqual(checked);
+        expect(interactionReceiptStatus(checked!)).toBe("confirmed");
+        expect(read).toHaveBeenCalledExactlyOnceWith("command.getReceipt", { commandId });
+        expect(retrySynchronization).toHaveBeenCalledOnce();
+      } finally { await reopened.close(); }
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
   it("keeps credentials out of body SQLite and commits draft+command atomically", async () => {
     const { store, sql } = await fixture();
     await store.putCommandAndClearDraft(command, key, 1);

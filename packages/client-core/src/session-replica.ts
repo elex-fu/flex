@@ -1,10 +1,14 @@
 import { ProjectedItemSchema } from "@flyx/mvp-protocol";
-import type { OpenViewResponse, ProjectedItem, TimelineCursor, TimelineInteractionSummary, TimelinePage } from "@flyx/mvp-protocol";
-import { ClientError, errorInfo, Signal } from "./common.js";
+import type { InteractionRespondApprovalRequest, OpenViewResponse, ProjectedItem, TimelineCursor, TimelineInteractionSummary, TimelinePage } from "@flyx/mvp-protocol";
+import { ClientError, errorInfo, isRecord, Signal } from "./common.js";
 import type { ClientErrorInfo, SyncState, Unsubscribe } from "./types.js";
 
 export type ReplicaMode = "legacy" | "canonical";
 export interface ReplicaFence { sessionId: string; replicaGeneration: number; transportGeneration: number }
+export function deliveredApprovalAction(item: { kind: string; status: string }, content: unknown): InteractionRespondApprovalRequest["action"] | undefined {
+  if (item.kind !== "approval" || !["delivered", "confirmed", "resolved"].includes(item.status) || !isRecord(content)) return;
+  if (content.action === "allow_once" || content.action === "deny") return content.action;
+}
 export interface ReplicaWindow {
   first?: { displaySequence: number; itemId: string };
   last?: { displaySequence: number; itemId: string };

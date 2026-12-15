@@ -23,6 +23,8 @@ export * from "./attention-client.js";
 
 export * from "./recovery-client.js";
 export * from "./session-client.js";
+export * from "./session-overview.js";
 export * from "./checkpoint-client.js";
 export * from "./worktree-client.js";
 export * from "./core-controls.js";
+export * from "./automation-client.js";

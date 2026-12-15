@@ -1,9 +1,73 @@
 import { describe, expect, it } from "vitest";
-import { ClientError } from "./common.js";
+import { ClientError, payloadHash } from "./common.js";
 import { CommandOutbox } from "./command-outbox.js";
 import { MemoryClientStore } from "./host-profile-store.js";
 
 describe("durable command outbox", () => {
+  it("keeps an original steer command with proof that a changed target prevented its wire send", async () => {
+    const store = new MemoryClientStore();
+    let writes = 0;
+    const outbox = new CommandOutbox(store, "host-a", async () => { writes++; return {}; });
+    const guard = () => { throw new ClientError("STEER_TARGET_CHANGED", "The original Turn ended"); };
+    const original = { sessionId: "session-a", turnId: "turn-a", prompt: "append one instruction" };
+    await expect(outbox.execute("session.steerTurn", original, "steer-command", guard))
+      .rejects.toMatchObject({ code: "STEER_TARGET_CHANGED" });
+    expect(await store.getCommand("steer-command")).toMatchObject({
+      state: "terminal", dispatchState: "not_dispatched", payload: original, error: { code: "STEER_TARGET_CHANGED" },
+    });
+    await expect(outbox.retry("steer-command")).rejects.toMatchObject({ code: "STEER_TARGET_CHANGED" });
+    expect(writes).toBe(0);
+  });
+
+  it("rejects a steer receipt for another Turn and queries the original instead of sending again", async () => {
+    const store = new MemoryClientStore();
+    const original = { sessionId: "session-a", turnId: "turn-a", prompt: "append one instruction" };
+    const receipt = { commandId: "steer-command", targetSessionId: "session-a", state: "completed" };
+    let sends = 0;
+    let queries = 0;
+    const outbox = new CommandOutbox(store, "host-a", async (method) => {
+      if (method === "session.steerTurn") {
+        sends++;
+        return { sessionId: original.sessionId, turnId: "turn-b", status: "delivered", receipt };
+      }
+      expect(method).toBe("command.getReceipt");
+      queries++;
+      return {
+        found: true, commandId: receipt.commandId, method: "session.steerTurn", state: receipt.state,
+        response: { sessionId: original.sessionId, turnId: original.turnId, status: "delivered", receipt },
+      };
+    });
+    await expect(outbox.execute("session.steerTurn", original, receipt.commandId)).rejects.toMatchObject({ code: "INVALID_RPC_RESPONSE" });
+    expect(await store.getCommand(receipt.commandId)).toMatchObject({ state: "receipt_unknown", dispatchState: "possibly_dispatched" });
+    await outbox.reconcile();
+    expect(await store.getCommand(receipt.commandId)).toMatchObject({ state: "terminal", result: { turnId: original.turnId } });
+    expect([sends, queries]).toEqual([1, 1]);
+  });
+
+  it("recovers the original targeted interrupt from a raw Host receipt without resending", async () => {
+    const store = new MemoryClientStore();
+    const commandId = "interrupt-original";
+    const method = "session.interrupt";
+    const target = { sessionId: "session-a", turnId: "turn-a", expectedRevision: 3 };
+    const receipt = { commandId, targetSessionId: target.sessionId, state: "completed" };
+    const first = new CommandOutbox(store, "host-a", async () => ({ sessionId: target.sessionId, turnId: "turn-b", status: "already_terminal", receipt }));
+    await expect(first.execute(method, target, commandId)).rejects.toMatchObject({ code: "INVALID_RPC_RESPONSE" });
+    expect(await store.getCommand(commandId)).toMatchObject({ state: "receipt_unknown", dispatchState: "possibly_dispatched" });
+
+    let reportedTurn = "turn-b";
+    const requests: string[] = [];
+    const recovered = new CommandOutbox(store, "host-a", async (requested) => {
+      requests.push(requested);
+      return { found: true, commandId, method, state: receipt.state, response: { turnId: reportedTurn, status: "already_terminal" } };
+    });
+    await expect(recovered.queryReceipt(commandId)).rejects.toMatchObject({ code: "INVALID_RPC_RESPONSE" });
+    expect(await store.getCommand(commandId)).toMatchObject({ state: "receipt_unknown" });
+    reportedTurn = target.turnId;
+    await recovered.reconcile();
+    await expect(recovered.retry(commandId)).resolves.toEqual({ sessionId: target.sessionId, turnId: target.turnId, status: "already_terminal", receipt });
+    expect(requests).toEqual(["command.getReceipt", "command.getReceipt"]);
+  });
+
   it("commits before send and recovers a lost response after client restart without resending", async () => {
     const store = new MemoryClientStore();
     let writes = 0;
@@ -25,6 +89,110 @@ describe("durable command outbox", () => {
     expect(writes).toBe(1);
     expect(await afterRestart.retry("command-one")).toEqual({ turnId: "turn-one" });
     expect(queries).toHaveLength(2);
+  });
+
+  it("checks the original queue receipt after a lost or mismatched response without re-enqueueing", async () => {
+    const store = new MemoryClientStore();
+    const commandId = "queue-command";
+    const payload = { sessionId: "target-session", prompt: "follow up" };
+    const result = {
+      sessionId: "target-session",
+      item: { queueId: "work", sessionId: "target-session", state: "queued", queuedAt: "2026-11-28T00:00:00Z" },
+      receipt: { commandId, targetSessionId: "target-session", state: "completed" },
+    };
+    const first = new CommandOutbox(store, "host-a", async () => ({ ...result, receipt: { ...result.receipt, commandId: "other" } }));
+    await expect(first.execute("session.queueTurn", payload, commandId)).rejects.toMatchObject({ code: "INVALID_RPC_RESPONSE" });
+    expect(await store.getCommand(commandId)).toMatchObject({ state: "receipt_unknown" });
+
+    const methods: string[] = [];
+    const recovered = new CommandOutbox(store, "host-a", async (method) => {
+      methods.push(method);
+      return { found: true, method: "session.queueTurn", commandId, state: "completed", response: result };
+    });
+    await recovered.reconcile();
+    await expect(recovered.retry(commandId)).resolves.toEqual(result);
+    expect(await store.getCommand(commandId)).toMatchObject({ state: "terminal", result });
+    expect(methods).toEqual(["command.getReceipt"]);
+  });
+
+  it.each([
+    { method: "session.resumeQueuedTurns", errorCode: "QUEUE_PAUSE_CONFLICT", version: { expectedPauseVersion: "original-pause" }, newer: { expectedPauseVersion: "new-pause" } },
+    { method: "session.editQueuedTurn", errorCode: "QUEUE_ITEM_REVISION_CONFLICT", version: { queueId: "queue-a", prompt: "edit", expectedItemRevision: 1 }, newer: { expectedItemRevision: 2 } },
+    { method: "session.moveQueuedTurn", errorCode: "QUEUE_ORDER_CONFLICT", version: { queueId: "queue-a", beforeQueueId: null, expectedQueueVersion: "original-order" }, newer: { expectedQueueVersion: "new-order" } },
+  ])("keeps the persisted version when explicitly submitting $method after reconnect", async ({ method, errorCode, version, newer }) => {
+    const store = new MemoryClientStore();
+    const commandId = "saved-queue-control";
+    const payload = { sessionId: "session-a", ...version };
+    await store.putCommand({ commandId, method, payload, hostId: "host-a", payloadHash: await payloadHash(method, payload),
+      createdAt: "2026-12-12T00:00:00Z", state: "queued", dispatchState: "not_dispatched" });
+    const messages: { method: string; payload: unknown; commandId?: string }[] = [];
+    const outbox = new CommandOutbox(store, "host-a", async (method, payload, id) => {
+      messages.push({ method, payload, ...(id ? { commandId: id } : {}) });
+      if (method === "command.getReceipt") return { found: false, commandId };
+      throw new ClientError(errorCode, "Another device changed the queue");
+    });
+
+    await expect(outbox.execute(method, { ...payload, ...newer }, commandId)).rejects.toMatchObject({ code: "COMMAND_ID_CONFLICT" });
+    expect(messages).toHaveLength(0);
+    await expect(outbox.retry(commandId)).rejects.toMatchObject({ code: errorCode });
+    expect(messages).toEqual([
+      { method: "command.getReceipt", payload: { commandId } },
+      { method, payload, commandId },
+    ]);
+  });
+
+  it.each([
+    { method: "session.editQueuedTurn", version: { prompt: "edit", expectedItemRevision: 1 } },
+    { method: "session.moveQueuedTurn", version: { beforeQueueId: null, expectedQueueVersion: "order" } },
+  ])("recovers $method only from the original item's receipt", async ({ method, version }) => {
+    const store = new MemoryClientStore();
+    const commandId = "queue-control";
+    const payload = { sessionId: "session-a", queueId: "queue-a", ...version };
+    const receipt = { commandId, targetSessionId: payload.sessionId, state: "completed" };
+    const result = { sessionId: payload.sessionId, receipt,
+      item: { queueId: payload.queueId, sessionId: payload.sessionId, state: "queued", queuedAt: "2026-12-12T00:00:00Z" } };
+    const first = new CommandOutbox(store, "host-a", async () => ({ ...result, item: { ...result.item, queueId: "queue-b" } }));
+    await expect(first.execute(method, payload, commandId)).rejects.toMatchObject({ code: "INVALID_RPC_RESPONSE" });
+    expect(await store.getCommand(commandId)).toMatchObject({ state: "receipt_unknown" });
+
+    const methods: string[] = [];
+    const recovered = new CommandOutbox(store, "host-a", async (requested) => {
+      methods.push(requested);
+      return { found: true, method, commandId, state: "completed", response: result };
+    });
+    await recovered.reconcile();
+    await expect(recovered.retry(commandId)).resolves.toEqual(result);
+    expect(methods).toEqual(["command.getReceipt"]);
+  });
+
+  it("recovers a lost child creation using the original parent Turn and workspace receipt", async () => {
+    const store = new MemoryClientStore();
+    const commandId = "child-command";
+    const method = "session.createChildTask";
+    const target = { sessionId: "session-a", parentTurnId: "turn-a", workspaceId: "workspace-a", prompt: "Check tests" };
+    const receipt = { commandId, targetSessionId: target.sessionId, state: "completed" };
+    const result = { sessionId: target.sessionId, receipt,
+      child: { sessionId: "child-a", parentTurnId: target.parentTurnId, workspaceId: target.workspaceId,
+        queueId: "child-queue", state: "queued", createdAt: "2026-12-12T00:00:00Z" } };
+    const methods: string[] = [];
+    const first = new CommandOutbox(store, "host-a", async (requested) => {
+      methods.push(requested);
+      throw new ClientError("CONNECTION_CLOSED", "Host response dropped");
+    });
+    await expect(first.execute(method, target, commandId)).rejects.toMatchObject({ code: "CONNECTION_CLOSED" });
+    let response = { ...result, child: { ...result.child, parentTurnId: "turn-b" } };
+    const recovered = new CommandOutbox(store, "host-a", async (requested) => {
+      methods.push(requested);
+      return { found: true, method, commandId, state: "completed", response };
+    });
+    await expect(recovered.queryReceipt(commandId)).rejects.toMatchObject({ code: "INVALID_RPC_RESPONSE" });
+    response = { ...result, child: { ...result.child, workspaceId: "workspace-b" } };
+    await expect(recovered.queryReceipt(commandId)).rejects.toMatchObject({ code: "INVALID_RPC_RESPONSE" });
+    expect(await store.getCommand(commandId)).toMatchObject({ state: "receipt_unknown" });
+    response = result;
+    await recovered.reconcile();
+    await expect(recovered.retry(commandId)).resolves.toEqual(result);
+    expect(methods).toEqual([method, "command.getReceipt", "command.getReceipt", "command.getReceipt"]);
   });
 
   it("never replays a possibly dispatched operation even after an absent receipt", async () => {

@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import { checkpointReferences, type CoreControls, type CoreControlState } from "@flyx/client-core";
-import type { CheckpointFileContent } from "@flyx/mvp-protocol";
+import type { CheckpointFileContent, CheckpointRevertOperation } from "@flyx/mvp-protocol";
 import type { useHost } from "../use-host.js";
 import { useCoreControls } from "../use-core-controls.js";
+import { SessionChildTasks } from "./session-child-tasks.js";
 import { isRecord } from "../timeline.js";
+import { WebSessionOverview } from "./session-overview.js";
 
 function content(value: CheckpointFileContent): string {
   if (value.kind === "text") return value.text;
@@ -11,6 +13,21 @@ function content(value: CheckpointFileContent): string {
   if (value.kind === "unsupported") return `无法读取：${value.reason}`;
   return `${value.binary ? "二进制内容" : "大文件内容"} · ${value.contentRef.bytes} bytes（内容引用）`;
 }
+const revertStages: Record<CheckpointRevertOperation["stage"], string> = {
+  validated: "已核对回退范围",
+  safety_captured: "已保存安全检查点",
+  workspace_restored: "已恢复工作区和暂存区",
+  provider_rewound: "Provider 会话已回退",
+  projection_committed: "已提交回退后的会话视图",
+  partial_failure: "部分步骤需要核对",
+};
+const revertStatuses: Record<CheckpointRevertOperation["status"], string> = {
+  queued: "排队中",
+  running: "进行中",
+  blocked: "已阻塞",
+  completed: "已完成",
+  rolled_back: "已恢复至安全检查点",
+};
 export function CorePanels({ host }: { host: ReturnType<typeof useHost> }) {
   const { controls, state } = useCoreControls(host);
   return <CorePanelsView key={`${host.connection.profile?.hostId}:${host.selectedSessionId ?? ""}`} host={host} controls={controls} state={state} />;
@@ -29,6 +46,7 @@ export function CorePanelsView({ host, controls, state }: { host: ReturnType<typ
   const currentReadiness = state.readiness?.workspaceId === workspaceId && state.readiness.providerInstanceId === providerId ? state.readiness : undefined;
   const recovery = state.recovery;
   const evidenceCurrent = recovery && Date.parse(recovery.expiresAt) > Date.now();
+  const revert = state.revert;
   const revertEvidence = state.revertEvidence;
   const revertEvidenceCurrent = revertEvidence && Date.parse(revertEvidence.expiresAt) > Date.now();
   const repositories = [...new Map(state.workspaces.map((workspace) => [workspace.repositoryId, workspace])).values()];
@@ -44,12 +62,19 @@ export function CorePanelsView({ host, controls, state }: { host: ReturnType<typ
   }, [state.workspaces, state.providers, selected?.workspaceId, selected?.providerInstanceId]);
   const selectCreated = async (operation: Promise<{ sessionId: string } | undefined>) => { const session = await operation; if (session) await host.selectSession(session.sessionId); };
   return <div className="core-panels">
-    <section className="card" aria-label="会话与资源"><div className="section-head"><h2>会话与资源</h2><button className="ghost" disabled={!online || busy || !controls.supports("sessions")} onClick={() => void controls.refresh()}>刷新目录与状态</button></div>
-      {!controls.supports("sessions") ? <p>此 Host 未提供会话目录能力。请升级 Host 后管理会话与已登记资源。</p> : <>
+    <section className="card" aria-label="会话与资源"><div className="section-head"><h2>会话与资源</h2><button className="ghost" disabled={!online || busy || !controls.supports("sessions")} onClick={() => void (state.includeArchived ? controls.refresh() : controls.refreshResources())}>刷新资源与状态</button></div>
+      {host.connection.profile && host.sessionOverviewState.status !== "unsupported" && <WebSessionOverview host={host} />}
+      {!controls.supports("sessions") ? online && <p>此 Host 未提供会话目录能力。请升级 Host 后管理会话与已登记资源。</p> : <>
         {!host.deviceScopes.includes("session:write") && <p className="muted">此设备只有读取权限。请在 Host 授予 session:write 后管理会话或执行恢复。</p>}
         <label className="field-label"><input type="checkbox" checked={state.includeArchived} disabled={!online || busy} onChange={(event) => void controls.refresh(event.target.checked)} />显示已归档会话</label>
-        <ul className="core-session-list">{state.sessions.map((session) => <li key={session.sessionId}><button className={session.sessionId === host.selectedSessionId ? "primary" : "ghost"} disabled={!online || busy} onClick={() => void host.selectSession(session.sessionId)}>{session.title || "未命名会话"}</button><small>{session.provider} · {session.status === "archived" ? "已归档" : session.activityState} · {session.residency}{session.activityState === "waiting_approval" ? " · 待交互" : ""}{session.activityState === "outcome_unknown" || session.residency === "blocked" ? " · 需要恢复核对" : ""}</small></li>)}</ul>
-        {state.nextSessionId && <button className="ghost" disabled={!online || busy} onClick={() => void controls.refresh(state.includeArchived, true)}>读取更多会话</button>}
+        {state.includeArchived && <>
+          <ul className="core-session-list">{state.sessions.filter((session) => session.status === "archived").map((session) => <li key={session.sessionId}>
+            <button className={session.sessionId === host.selectedSessionId ? "primary" : "ghost"} disabled={!online || busy}
+              onClick={() => void host.selectSession(session.sessionId)}>{session.title || "未命名会话"}</button>
+            <small>{session.provider} · 已归档</small>
+          </li>)}</ul>
+          {state.nextSessionId && <button className="ghost" disabled={!online || busy} onClick={() => void controls.refresh(true, true)}>继续查找归档会话</button>}
+        </>}
         {selected && <div className="core-group"><p>当前绑定：{state.workspaces.find((workspace) => workspace.workspaceId === selected.workspaceId)?.label ?? "已登记工作区"} · {selected.provider}。改用其他 Provider 时请新建会话。</p><label className="field-label">会话名称<input value={rename} maxLength={256} onChange={(event) => setRename(event.target.value)} /></label><div className="section-actions"><button className="ghost" disabled={!writable || rename === selected.title} onClick={() => void controls.changeSession("rename", rename)}>保存名称</button><button className="ghost" disabled={!writable || selected.activityState !== "idle"} onClick={() => void controls.changeSession(selected.status === "archived" ? "unarchive" : "archive")}>{selected.status === "archived" ? "取消归档" : "归档会话"}</button><button className="ghost" disabled={!writable || selected.activityState !== "idle" || selected.residency === "unloaded"} onClick={() => void controls.changeSession("closeRuntime")}>关闭运行时</button></div><p className="muted">关闭运行时后保留会话历史。进行中的任务需要先中止；归档不会中止任务。</p></div>}
         <form className="core-group" onSubmit={(event) => { event.preventDefault(); void selectCreated(controls.createSession(workspaceId, providerId, title.trim() || "Untitled session")); }}><h3>新建会话</h3>
           <label className="field-label">已登记工作区<select value={workspaceId} onChange={(event) => setWorkspaceId(event.target.value)}>{state.workspaces.map((workspace) => <option key={workspace.workspaceId} value={workspace.workspaceId}>{workspace.label} · {workspace.kind} · {workspace.state}</option>)}</select></label>
@@ -61,7 +86,9 @@ export function CorePanelsView({ host, controls, state }: { host: ReturnType<typ
         </form>
       </>}
     </section>
-    {host.selectedSessionId && <section className="card" aria-label="恢复核对"><div className="section-head"><h2>恢复核对</h2><button className="ghost" disabled={!online || busy || !controls.supports("recovery") || !state.snapshot?.activeTurn} onClick={() => void controls.inspectRecovery()}>检查原执行</button></div>
+    {host.childTaskFocus && <SessionChildTasks key={host.childTaskFocus.parentTurnId} host={host} focus={host.childTaskFocus}
+      workspaces={state.workspaces} parentWorkspaceId={selected?.workspaceId}/>}
+    {host.selectedSessionId && <section id="session-recovery" tabIndex={-1} className="card" aria-label="恢复核对"><div className="section-head"><h2>恢复核对</h2><button className="ghost" disabled={!online || busy || !controls.supports("recovery") || !state.snapshot?.activeTurn} onClick={() => void controls.inspectRecovery()}>检查原执行</button></div>
       {!controls.supports("recovery") ? <p>此 Host 未提供恢复核对能力。请在电脑端核对原任务后升级 Host。</p> : <>
         <p>{synced ? "当前权威状态" : "上次核对状态（离线或同步中）"}：{selected?.activityState ?? "尚未读取"} · {selected?.residency ?? ""}</p>
         {!state.snapshot?.activeTurn && <p className="muted">当前快照没有待核对的原 Turn。</p>}
@@ -82,8 +109,24 @@ export function CorePanelsView({ host, controls, state }: { host: ReturnType<typ
           <div className="section-actions"><button className="ghost" disabled={!online || busy || state.diff.before.status !== "complete"} onClick={() => void controls.previewRevert(state.diff!.before.checkpointId)}>预览回到任务之前</button><button className="ghost" disabled={!online || busy || state.diff.after.status !== "complete"} onClick={() => void controls.previewRevert(state.diff!.after.checkpointId)}>预览回到任务之后</button></div>
         </div>}
         {state.preview && <div className="core-group"><h3>回退预览</h3><p>{state.preview.supported ? "可支持的预览" : "当前不可完整回退"} · {state.preview.totalFiles} 个文件 · 到期 {new Date(state.preview.expiresAt).toLocaleString()}</p><ul className="file-list">{state.preview.files.map((file) => <li key={`${file.layer}:${file.fileId}`}>{file.layer} · {file.path} · {file.action}{file.reason ? ` · ${file.reason}` : ""}</li>)}</ul>{state.preview.unsupported.map((file, index) => <p className="error" key={index}>{file.path}：{file.reason}</p>)}{state.preview.nextCursor && <button className="ghost" disabled={!online || busy} onClick={() => void controls.morePreview()}>读取剩余预览</button>}{controls.supports("revert") ? <><label className="field-label"><input type="checkbox" checked={confirmRevert} onChange={(event) => setConfirmRevert(event.target.checked)} />已核对预览，确认回退文件、暂存区与 Provider 会话。</label><button className="danger" disabled={!writable || !state.preview.supported || !confirmRevert || Boolean(state.preview.nextCursor) || Date.parse(state.preview.expiresAt) <= Date.now()} onClick={() => void controls.executeRevert(confirmRevert, state.preview!.planId)}>执行完整回退</button></> : <p>Host 未提供完整回退能力。请在电脑端核对该 Provider 的回退支持。</p>}</div>}
-        {sessionCommands.filter((command) => command.method.startsWith("checkpoint.") && isRecord(command.result) && typeof command.result.operationId === "string").map((command) => <button className="ghost" key={command.commandId} disabled={!online || busy} onClick={() => void controls.inspectRevert((command.result as { operationId: string }).operationId)}>核对回退操作进度 · {command.method}</button>)}
-        {state.revert && <div className="core-group"><h3>回退操作进度</h3><p role="status">{state.revert.status} · {state.revert.stage} · {state.revert.appliedSteps}/{state.revert.totalSteps}{state.revert.errorCode ? ` · ${state.revert.errorCode}` : ""}</p><button className="ghost" disabled={!online || busy} onClick={() => void controls.inspectRevert(state.revert!.operationId)}>检查当前操作与安全点</button>{revertEvidence?.reason && <p>{revertEvidence.reason}</p>}{revertEvidence && <><label className="field-label"><input type="checkbox" checked={confirmRevert} onChange={(event) => setConfirmRevert(event.target.checked)} />确认使用本次检查证据执行所选恢复操作。</label><div className="section-actions">{revertEvidence.resumable && <button disabled={!writable || !revertEvidenceCurrent || !confirmRevert} onClick={() => void controls.recoverRevert("resumeVerified", confirmRevert, revertEvidence.evidenceId)}>继续已验证回退</button>}{revertEvidence.safetyRollbackAvailable && <button className="danger" disabled={!writable || !revertEvidenceCurrent || !confirmRevert} onClick={() => void controls.recoverRevert("rollbackToSafety", confirmRevert, revertEvidence.evidenceId)}>恢复安全检查点</button>}</div></>}</div>}
+        {sessionCommands.filter((command) => command.method.startsWith("checkpoint.") && isRecord(command.result) && typeof command.result.operationId === "string").map((command) => <button className="ghost" key={command.commandId} disabled={!online || busy} onClick={() => void controls.inspectRevert((command.result as { operationId: string }).operationId, false)}>核对回退操作进度 · {command.method}</button>)}
+        {revert && <div className="core-group">
+          <h3>回退操作进度</h3>
+          <p role="status">{revertStatuses[revert.status]} · {revert.status === "blocked" && revert.stage !== "partial_failure" ? "最近确认阶段为" : ""}{revertStages[revert.stage]} · 已应用 {revert.appliedSteps}/{revert.totalSteps} 步{revert.errorCode ? ` · ${revert.errorCode}` : ""}</p>
+          <p className="muted">范围：{revert.mode === "revert" ? "文件、暂存区与 Provider 会话" : "工作区与暂存区"}{revert.safetyCheckpointId ? " · 安全检查点已保存" : ""}</p>
+          <div className="section-actions">
+            <button className="ghost" disabled={!online || busy} onClick={() => void controls.inspectRevert(revert.operationId, false)}>重新读取进度</button>
+            {revert.status === "blocked" && <button className="ghost" disabled={!writable} onClick={() => void controls.inspectRevert(revert.operationId)}>检查当前操作与安全点</button>}
+          </div>
+          {revertEvidence?.reason && <p>{revertEvidence.reason}</p>}
+          {revertEvidence && <>
+            <label className="field-label"><input type="checkbox" checked={confirmRevert} onChange={(event) => setConfirmRevert(event.target.checked)} />确认使用本次检查证据执行所选恢复操作。</label>
+            <div className="section-actions">
+              {revertEvidence.resumable && <button disabled={!writable || !revertEvidenceCurrent || !confirmRevert} onClick={() => void controls.recoverRevert("resumeVerified", confirmRevert, revertEvidence.evidenceId)}>继续已验证回退</button>}
+              {revertEvidence.safetyRollbackAvailable && <button className="danger" disabled={!writable || !revertEvidenceCurrent || !confirmRevert} onClick={() => void controls.recoverRevert("rollbackToSafety", confirmRevert, revertEvidence.evidenceId)}>恢复安全检查点</button>}
+            </div>
+          </>}
+        </div>}
       </>}
     </section>}
     {host.selectedSessionId && <section className="card" aria-label="隔离工作区"><div className="section-head"><h2>隔离工作区</h2><button className="ghost" disabled={!online || busy || !controls.supports("worktrees")} onClick={() => void controls.listWorktrees()}>刷新工作区</button></div>

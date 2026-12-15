@@ -61,3 +61,13 @@ test("Worktree flow displays two receipts and asks to inspect the original opera
   assert.match(html, /核对原工作区操作/);
   assert.match(html, /超时或刷新后只核对原命令，不创建第二份资源/);
 });
+test("shows the last proved revert phase alongside the original block and waits for recovery evidence", () => {
+  const revert = { operationId: "original-revert", sessionId: "session", checkpointId: "before", mode: "revert" as const,
+    stage: "workspace_restored" as const, status: "blocked" as const, revision: 4, sessionRevision: 12, totalSteps: 3,
+    appliedSteps: 2, safetyCheckpointId: "safety", recoveryRequired: true, errorCode: "NATIVE_OUTCOME_UNKNOWN" };
+  const html = render({ revert });
+  assert.match(html, /已阻塞 · 最近确认阶段为已恢复工作区和暂存区 · 已应用 2\/3 步 · NATIVE_OUTCOME_UNKNOWN/);
+  assert.match(html, /检查当前操作与安全点/);
+  assert.doesNotMatch(html, /继续已验证回退<\/button>|恢复安全检查点<\/button>/);
+  assert.match(render({ revert: { ...revert, stage: "partial_failure" } }), /已阻塞 · 部分步骤需要核对/);
+});

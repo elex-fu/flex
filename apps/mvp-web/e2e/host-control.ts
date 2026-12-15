@@ -5,13 +5,9 @@ import { dirname } from "node:path";
 /**
  * Process control for the deterministic E2E Host.
  *
- * Playwright's globalSetup and the test workers are separate processes, so
- * the Host handle cannot be shared as module state.  globalSetup exports the
- * server PID (`FLYX_E2E_HOST_PID`, printed by e2e-main in its READY marker
- * because killing the pnpm wrapper would orphan the real server process) and
- * the exact launch command (`FLYX_E2E_HOST_CMD`) through the environment;
- * this module turns them into kill/restart primitives for the resilience
- * specs.
+ * globalSetup and the test workers are separate processes, so globalSetup
+ * exports the server PID and exact launch command through the environment.
+ * Resilience specs use those values to kill and restart the original fixture.
  */
 
 type HostCommand = { command: string; args: string[]; cwd: string; env: Record<string, string> };
@@ -67,16 +63,12 @@ export async function startHost(options: { keepData: boolean }): Promise<HostRea
     stdio: ["ignore", "pipe", "pipe"],
   });
   spawnedHosts.push({ child });
-  child.stderr?.setEncoding("utf8");
-  child.stderr?.on("data", (chunk: string) => {
-    process.stderr.write(`[e2e-host] ${chunk}`);
-  });
   const ready = await waitForHostReady(child);
   spawnedHosts[spawnedHosts.length - 1]!.pid = ready.pid;
 
   process.env.FLYX_E2E_BASE_URL = ready.baseUrl;
   process.env.FLYX_E2E_PAIRING_TOKEN = ready.token;
-  process.env.FLYX_E2E_PAIRING_TOKENS = JSON.stringify(ready.tokens);
+  process.env.FLYX_E2E_PAIRING_TOKENS = JSON.stringify(ready.tokens.filter((grant) => grant !== ready.token));
   process.env.FLYX_E2E_HOST_PID = String(ready.pid);
   if (!options.keepData) {
     const claimFile = process.env.FLYX_E2E_CLAIM_FILE;
@@ -88,33 +80,45 @@ export async function startHost(options: { keepData: boolean }): Promise<HostRea
   return ready;
 }
 
-function waitForHostReady(child: ChildProcess): Promise<HostReady> {
+export function waitForHostReady(child: ChildProcess): Promise<HostReady> {
   return new Promise((resolvePromise, rejectPromise) => {
     let buffered = "";
+    let stderr = "";
     const timeout = setTimeout(() => {
-      rejectPromise(new Error(`restarted Host did not report readiness in 30s; stdout: ${buffered}`));
+      fail("Deterministic Host did not report readiness in 30s");
     }, 30_000);
-    child.once("error", (error) => {
+    const cleanup = () => {
       clearTimeout(timeout);
-      rejectPromise(error);
-    });
-    const onData = (chunk: string | Buffer): void => {
-      buffered += chunk;
-      const match = /^FLYX_E2E_HOST_READY base=(\S+) token=(\S+)(?: tokens=([\S]+))?(?: pid=(\d+))?\s*$/m.exec(buffered);
+      child.stdout!.off("data", onData);
+      child.stdout!.resume();
+      child.off("error", onError);
+      child.off("exit", onExit);
+    };
+    const fail = (message: string) => {
+      cleanup();
+      rejectPromise(new Error(stderr.trim() ? `${message}\n${stderr.trim()}` : message));
+    };
+    const onError = (error: Error) => fail(error.message);
+    const onExit = (code: number | null, signal: NodeJS.Signals | null) => fail(`Deterministic Host exited before readiness (${signal ?? code})`);
+    const onData = (chunk: string): void => {
+      buffered = (buffered + chunk).slice(-16_384);
+      const match = /^FLYX_E2E_HOST_READY base=(\S+) token=(\S+)(?: tokens=(\S+))?(?: pid=(\d+))?\r?\n/m.exec(buffered);
       if (match) {
-        clearTimeout(timeout);
-        child.stdout!.off("data", onData);
-        const tokens = match[3] ? match[3].split(",") : [match[2]!];
         const pid = match[4] ? Number(match[4]) : child.pid;
-        if (!pid) {
-          rejectPromise(new Error("Host READY marker carried no pid"));
-          return;
-        }
-        resolvePromise({ baseUrl: match[1]!, token: match[2]!, tokens, pid });
+        if (!pid) { fail("Host READY marker carried no pid"); return; }
+        cleanup();
+        resolvePromise({ baseUrl: match[1]!, token: match[2]!, tokens: match[3] ? match[3].split(",") : [match[2]!], pid });
       }
     };
     child.stdout!.setEncoding("utf8");
     child.stdout!.on("data", onData);
+    child.stderr!.setEncoding("utf8");
+    child.stderr!.on("data", (chunk: string) => {
+      stderr = (stderr + chunk).slice(-4_000);
+      process.stderr.write(`[e2e-host] ${chunk}`);
+    });
+    child.once("error", onError);
+    child.once("exit", onExit);
   });
 }
 

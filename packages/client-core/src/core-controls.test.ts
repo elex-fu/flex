@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { CHECKPOINT_DIFF_CAPABILITY, CHECKPOINT_REVERT_CAPABILITY, RecoveryCapability, SESSION_CATALOG_CAPABILITY, WORKTREE_CAPABILITY, type RecoveryEvidence, type SessionSnapshotV2, type SessionSummaryV2, type WorktreeResult } from "@flyx/mvp-protocol";
+import { CHECKPOINT_DIFF_CAPABILITY, CHECKPOINT_REVERT_CAPABILITY, RecoveryCapability, SESSION_CATALOG_CAPABILITY, TURN_INTERRUPT_TARGET_CAPABILITY, WORKTREE_CAPABILITY, type RecoveryEvidence, type SessionSnapshotV2, type SessionSummaryV2, type WorktreeResult } from "@flyx/mvp-protocol";
 import { CoreControls, checkpointReferences, recoveryWritePayload, worktreeSessionCommandId, type CoreControlPort, type CoreSelection } from "./core-controls.js";
 import { MemoryClientStore } from "./host-profile-store.js";
 import { CommandOutbox } from "./command-outbox.js";
@@ -51,6 +51,19 @@ describe("core product controls", () => {
     expect(controls.getState().workspaces).toHaveLength(1); expect(controls.getState().providers).toHaveLength(1);
     expect(f.request.mock.calls.every(([method]) => ["session.list", "workspace.list", "provider.list", "session.getSnapshot"].includes(method))).toBe(true);
     expect(await f.store.listCommands("host")).toEqual([]);
+  });
+  it("refreshes selected resources without refetching or replacing the browsed catalog", async () => {
+    const f = fixture(), controls = f.controller();
+    f.handlers.set("session.list", () => ({ sessions: [{ ...summary("archived"), status: "archived" }] }));
+    await controls.refresh(true);
+    f.request.mockClear();
+    await controls.refreshResources();
+    expect(f.request.mock.calls.map(([method]) => method)).toEqual(["workspace.list", "provider.list", "session.getSnapshot"]);
+    expect(controls.getState()).toMatchObject({
+      includeArchived: true,
+      sessions: [{ sessionId: "archived", status: "archived" }],
+      snapshot: { session: { sessionId: "session" } },
+    });
   });
   it("ignores a late catalog response after Session, replica or transport selection changes", async () => {
     for (const changed of [{ sessionId: "another" }, { replicaGeneration: 2 }, { transportGeneration: 2 }]) {
@@ -183,6 +196,20 @@ describe("core product controls", () => {
     expect(recovery?.[1]).toMatchObject({ operationId: "revert", evidenceId: "revert-evidence", expectedSessionRevision: 4, confirmation: true });
     expect(f.request.mock.calls.filter(([method]) => method === "checkpoint.executeRevert")).toHaveLength(1);
   });
+  it("keeps the original partial revert visible when recovery inspection is blocked", async () => {
+    const f = fixture(), controls = f.controller(); await controls.refresh();
+    const operation = { operationId: "revert", sessionId: "session", checkpointId: "before", mode: "revert", stage: "partial_failure", status: "blocked",
+      revision: 2, sessionRevision: 4, totalSteps: 3, appliedSteps: 1, recoveryRequired: true, safetyCheckpointId: "safety" };
+    f.handlers.set("checkpoint.getRevertOperation", () => operation);
+    f.handlers.set("checkpoint.inspectRevert", () => { throw new ClientError("RECOVERY_BLOCKED", "Original workspace writers have not been proven stopped"); });
+    await controls.inspectRevert("revert");
+    expect(controls.getState()).toMatchObject({ revert: operation, error: "Original workspace writers have not been proven stopped" });
+    expect(controls.getState().revertEvidence).toBeUndefined();
+    const inspectionCount = f.request.mock.calls.filter(([method]) => method === "checkpoint.inspectRevert").length;
+    await controls.inspectRevert("revert", false);
+    expect(controls.getState().revert).toEqual(operation);
+    expect(f.request.mock.calls.filter(([method]) => method === "checkpoint.inspectRevert")).toHaveLength(inspectionCount);
+  });
   it("gates unsupported capabilities and refuses unregistered repository paths without writing", async () => {
     const f = fixture(), controls = f.controller(); f.capabilities.clear(); await controls.refresh();
     expect(controls.getState().error).toContain("catalog");
@@ -200,6 +227,32 @@ describe("core product controls", () => {
     expect(write?.[2]).toBe(original);
     expect(f.port.retrySynchronization).toHaveBeenCalled();
     expect(controls.getState().error).toBeUndefined();
+  });
+  it("binds a negotiated interrupt to the displayed Turn, not an unrelated unresolved control", async () => {
+    const f = fixture(), controls = f.controller();
+    f.capabilities.add(TURN_INTERRUPT_TARGET_CAPABILITY);
+    f.setSnapshot(activeTurnSnapshot()); await controls.refresh();
+    await f.store.putCommand({ commandId: "prior-turn-interrupt", hostId: "host", method: "session.interrupt", payloadHash: "hash",
+      payload: { sessionId: "session", turnId: "prior-turn" }, state: "receipt_unknown", outcomeUnknown: true, createdAt: new Date(now).toISOString() });
+    f.handlers.set("session.interrupt", (_payload, id) => ({ ...interruptResponse(id), receipt: { commandId: id, targetSessionId: "session", state: "accepted" } }));
+    await expect(controls.interrupt("original-turn")).resolves.toMatchObject({ turnId: "original-turn" });
+    expect(f.request).toHaveBeenCalledWith("session.interrupt", { sessionId: "session", turnId: "original-turn", expectedRevision: 3 }, original);
+    await controls.interrupt("original-turn");
+    expect(controls.getState()).toMatchObject({ errorCode: "COMMAND_REVIEW_REQUIRED" });
+    expect(f.request.mock.calls.filter(([method]) => method === "session.interrupt")).toHaveLength(1);
+  });
+  it("does not retarget an interrupt when authority changes while checking the Outbox", async () => {
+    const f = fixture(), controls = f.controller();
+    f.capabilities.add(TURN_INTERRUPT_TARGET_CAPABILITY);
+    const shown = activeTurnSnapshot(); f.setSnapshot(shown); await controls.refresh();
+    vi.spyOn(f.store, "listCommands").mockImplementationOnce(async () => {
+      controls.acceptSnapshot({ ...shown, session: { ...shown.session, revision: 4 }, activeTurn: { ...shown.activeTurn!, id: "next-turn" } });
+      return [];
+    });
+    await controls.interrupt("original-turn");
+    expect(controls.getState()).toMatchObject({ errorCode: "INTERRUPT_TARGET_NOT_ACTIVE" });
+    expect(f.request.mock.calls.some(([method]) => method === "session.interrupt")).toBe(false);
+    expect(await f.store.listCommands("host")).toEqual([]);
   });
   it("refuses a second interrupt while the original command receipt is still pending", async () => {
     const f = fixture(), controls = f.controller(); f.setSnapshot(activeTurnSnapshot()); await controls.refresh();

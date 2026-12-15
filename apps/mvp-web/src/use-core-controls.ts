@@ -10,7 +10,7 @@ export function useCoreControls(host: ReturnType<typeof useHost>) {
   useEffect(() => {
     const hostId = host.connection.profile?.hostId;
     controls.select(hostId ? { hostId, sessionId: host.selectedSessionId, transportGeneration: host.connection.transportGeneration, replicaGeneration: host.replicaState?.replicaGeneration ?? 0 } : undefined);
-    if (hostId && host.online && host.connection.sync === "synced" && controls.supports("sessions")) void controls.refresh();
+    if (hostId && host.online && host.connection.sync === "synced" && controls.supports("sessions")) void controls.refreshResources();
   }, [controls, host.connection.profile?.hostId, host.selectedSessionId, host.connection.transportGeneration, host.replicaState?.replicaGeneration, host.online, host.connection.sync]);
   useEffect(() => {
     if (host.replicaState?.sync === "synced" && !host.replicaState.stale && host.replicaState.interactionsAuthoritative) controls.acceptSnapshot(host.replicaState.snapshot);

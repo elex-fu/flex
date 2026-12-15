@@ -1,5 +1,5 @@
-import { BOUNDED_CONTENT_CAPABILITY, decodeConnectionFragment, TIMELINE_PROJECTION_CAPABILITY, verifyHostDescriptor } from "@flyx/mvp-protocol";
-import type { HostDescriptorV1, ServerHelloV2, SessionEvent, TimelineContentReference } from "@flyx/mvp-protocol";
+import { BOUNDED_CONTENT_CAPABILITY, decodeConnectionFragment, InterruptTurnV2Schema, TIMELINE_PROJECTION_CAPABILITY, TURN_INTERRUPT_TARGET_CAPABILITY, verifyHostDescriptor } from "@flyx/mvp-protocol";
+import type { HostDescriptorV1, ServerHelloV2, SessionEvent, SessionSummaryV2, TimelineContentReference } from "@flyx/mvp-protocol";
 import { generateNoiseKeyPair } from "@flyx/secure-channel";
 import { abortError, assertNotAborted, ClientError, errorInfo, isRecord, payloadHash, Signal, toBase64Url, validateDirectUrl } from "./common.js";
 import { CommandOutbox } from "./command-outbox.js";
@@ -11,6 +11,7 @@ import { systemMonotonicClock } from "./platform.js";
 import type { MonotonicClock, PlatformSignals } from "./platform.js";
 import { SyncEngine } from "./sync-engine.js";
 import { SessionReplica, type ReplicaFence, type ReplicaMode, type SessionReplicaState } from "./session-replica.js";
+import { interruptibleTurnId } from "./session-client.js";
 import { TimelineReconciler } from "./timeline-reconciler.js";
 import { connectDirectWeb, directJson, fetchDirectDescriptor, pairDirectWeb } from "./transports/direct-web.js";
 import type { DirectWebOptions } from "./transports/direct-web.js";
@@ -46,6 +47,8 @@ export interface DraftCommandOptions {
   draftUpdatedAt?: number;
   /** The composer may clear its input only after this callback runs. */
   onPersisted?: (command: PendingCommand) => void;
+  /** Reject a changed Host or target before storing the draft handoff and before sending. */
+  assertBeforeDispatch?: () => void;
 }
 
 interface MemoryDeviceKey { publicKey: Uint8Array; secretKey: Uint8Array; deviceId?: string }
@@ -179,6 +182,9 @@ export class FlyxClient {
   getState(): ClientState { return structuredClone(this.state); }
   onState(handler: (state: ClientState) => void): Unsubscribe { handler(this.getState()); return this.states.subscribe(handler); }
   onEvent(handler: (event: SessionEvent) => void): Unsubscribe { return this.sync.onEvent(handler); }
+  onSessionDirectoryChanged(handler: (generation: number, sessions?: readonly SessionSummaryV2[]) => void): Unsubscribe {
+    return this.rpc.onSessionDirectoryChanged(handler);
+  }
   onSnapshot(handler: (snapshot: unknown) => void): Unsubscribe { return this.snapshots.subscribe(handler); }
   onReplica(handler: (state: SessionReplicaState) => void): Unsubscribe { return this.replica.onChange(handler); }
   getCacheError(): { code: string; message: string } | undefined { return this.cacheError ? { ...this.cacheError } : undefined; }
@@ -254,8 +260,32 @@ export class FlyxClient {
   async listPendingCommands(): Promise<PendingCommand[]> { return this.outbox?.list() ?? []; }
   request<T = unknown>(method: string, payload: unknown = {}): Promise<T> { return this.rpc.request<T>(method, payload); }
   command<T = unknown>(method: string, payload: unknown = {}, commandId?: string): Promise<T> {
+    return this.executeCommand<T>(method, payload, commandId);
+  }
+  private assertInterruptDispatch(payload: unknown): void {
+    const target = InterruptTurnV2Schema.safeParse(payload).data;
+    if (!target?.turnId) throw new ClientError("INTERRUPT_TARGET_REQUIRED", "Select the original active Turn before interrupting");
+    if (!this.supportsCapability(TURN_INTERRUPT_TARGET_CAPABILITY)) throw new ClientError("CAPABILITY_UNSUPPORTED", "Host has not negotiated interrupting the displayed Turn");
+    const replica = this.replica.getState();
+    if (this.state.connection !== "online" || this.state.sync !== "synced" || replica.mode !== "canonical"
+      || replica.stale || !replica.interactionsAuthoritative || replica.transportGeneration !== this.rpc.generation
+      || replica.sessionId !== target.sessionId || interruptibleTurnId(replica.snapshot, target.sessionId) !== target.turnId) {
+      throw new ClientError("INTERRUPT_TARGET_NOT_ACTIVE", "The original Turn is no longer interruptible in the current view");
+    }
+  }
+  private executeCommand<T>(method: string, payload: unknown, commandId?: string, assertBeforeDispatch?: () => void): Promise<T> {
     if (!this.outbox || this.state.connection !== "online" || this.state.sync !== "synced") return Promise.reject(new ClientError("NOT_CONNECTED", "Wait until the Host is connected and synchronized"));
-    return this.outbox.execute<T>(method, payload, commandId).then(async (result) => {
+    const targetedInterrupt = method === "session.interrupt" && (this.supportsCapability(TURN_INTERRUPT_TARGET_CAPABILITY)
+      || isRecord(payload) && Object.hasOwn(payload, "turnId"));
+    const target = targetedInterrupt ? InterruptTurnV2Schema.safeParse(payload).data : undefined;
+    if (targetedInterrupt && !target?.turnId) return Promise.reject(new ClientError("INTERRUPT_TARGET_REQUIRED", "Select the original active Turn before interrupting"));
+    const fence = target ? this.replica.currentFence() : undefined;
+    const check = target ? () => {
+      if (!fence || !this.replica.isCurrent(fence)) throw new ClientError("SELECTION_CHANGED", "Host, Session or connection changed; refresh the current view");
+      this.assertInterruptDispatch(target);
+      assertBeforeDispatch?.();
+    } : assertBeforeDispatch;
+    return this.outbox.execute<T>(method, target ?? payload, commandId, check).then(async (result) => {
       if (["access.revokeAll", "access.revokeAllDevices", "access.revokeSelf"].includes(method)) { this.locallyRevoked = true; await this.clearCurrentCredential(); }
       return result;
     });
@@ -268,11 +298,12 @@ export class FlyxClient {
     const commandId = options.commandId ?? crypto.randomUUID();
     const hash = await payloadHash(method, payload);
     if (lifecycle !== this.lifecycle) throw abortError();
+    options.assertBeforeDispatch?.();
     const command: PendingCommand = { commandId, hostId: key.hostId, method, payloadHash: hash, payload: structuredClone(payload), createdAt: new Date().toISOString(), state: "queued", dispatchState: "not_dispatched" };
     await this.store.putCommandAndClearDraft(command, key, options.draftUpdatedAt);
     if (lifecycle !== this.lifecycle) throw abortError();
     options.onPersisted?.(structuredClone(command));
-    return this.command<T>(method, payload, commandId);
+    return this.executeCommand<T>(method, payload, commandId, options.assertBeforeDispatch);
   }
   /** Read-only outcome review remains available while domain catch-up is unavailable. */
   queryCommandReceipt(commandId: string): Promise<PendingCommand> {
@@ -365,7 +396,12 @@ export class FlyxClient {
       if (lifecycle !== this.lifecycle || this.profile !== profile) return Promise.reject(abortError());
       if (method === "access.getReceipt" && isRecord(payload) && typeof payload.commandId === "string") return this.rpc.getAccessReceipt({ commandId: payload.commandId });
       return this.rpc.request(method, payload, commandId);
-    }, { supportsAccessReceipts: () => this.rpc.supports(ACCESS_RECEIPTS_CAPABILITY) });
+    }, {
+      supportsAccessReceipts: () => this.rpc.supports(ACCESS_RECEIPTS_CAPABILITY),
+      assertBeforeRetryDispatch: (command) => {
+        if (command.method === "session.interrupt") this.assertInterruptDispatch(command.payload);
+      },
+    });
     this.outbox.onChange((commands) => { this.unresolvedWrites = commands.some((command) => ["sent", "receipt_unknown"].includes(command.state)); this.outboxChanges.emit(commands); if (commands.some((command) => command.state === "accepted" && this.receiptChecks.get(command.commandId) !== this.authoritativeReceiptSignature)) this.scheduleReceiptReview(true); });
     this.supervisor = new ConnectionSupervisor({
       endpoints: () => profile.endpoints,

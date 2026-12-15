@@ -1,5 +1,5 @@
 import {
-  CHECKPOINT_DIFF_CAPABILITY, CHECKPOINT_REVERT_CAPABILITY, RecoveryCapability, SESSION_CATALOG_CAPABILITY, WORKTREE_CAPABILITY,
+  CHECKPOINT_DIFF_CAPABILITY, CHECKPOINT_REVERT_CAPABILITY, RecoveryCapability, SESSION_CATALOG_CAPABILITY, TURN_INTERRUPT_TARGET_CAPABILITY, WORKTREE_CAPABILITY,
   CatalogMutationResponseSchema, WorktreeResultSchema, CheckpointSummarySchema, SessionSnapshotV2Schema, type CheckpointSummary,
   type SessionSnapshotV2, type SessionSummaryV2, type WorkspaceSummaryV2, type ProviderInstanceSummaryV2,
   type RecoveryEvidence, type RecoveryOperation, type RecoveryInspectPayload,
@@ -7,7 +7,7 @@ import {
   type ManagedWorktreeSummary, type WorktreeResult,
   type TimelineContentReference,
 } from "@flyx/mvp-protocol";
-import { SessionClient, type SessionClientPort } from "./session-client.js";
+import { interruptibleTurnId, SessionClient, type SessionClientPort } from "./session-client.js";
 import { createRecoveryClient } from "./recovery-client.js";
 import { CheckpointClient } from "./checkpoint-client.js";
 import { WorktreeClient } from "./worktree-client.js";
@@ -27,7 +27,7 @@ export type ResourceReadiness = { workspaceId: string; providerInstanceId: strin
 export type WorktreeFlow = { command: PendingCommand; sessionCommandId: string; sessionCommand?: PendingCommand | undefined; result?: WorktreeResult | undefined };
 export type CoreControlState = {
   selection?: CoreSelection | undefined;
-  busy?: string | undefined; error?: string | undefined;
+  busy?: string | undefined; error?: string | undefined; errorCode?: string | undefined;
   sessions: SessionSummaryV2[]; nextSessionId?: string | undefined; includeArchived: boolean;
   workspaces: WorkspaceSummaryV2[]; providers: ProviderInstanceSummaryV2[];
   snapshot?: SessionSnapshotV2 | undefined; readiness?: ResourceReadiness | undefined;
@@ -38,6 +38,7 @@ export type CoreControlState = {
   worktrees: ManagedWorktreeSummary[]; nextWorktreeId?: string | undefined; flows: WorktreeFlow[]; worktreeOperation?: WorktreeResult | undefined;
 };
 type Ticket = { generation: number; selection: CoreSelection };
+type WriteOptions = { commandId?: string; interruptTurnId?: string };
 function empty(): CoreControlState { return { sessions: [], includeArchived: false, workspaces: [], providers: [], worktrees: [], flows: [] }; }
 function sessionFor(command: PendingCommand): string | undefined { return isRecord(command.payload) && typeof command.payload.sessionId === "string" ? command.payload.sessionId : undefined; }
 /** Accept only typed, scoped checkpoint summaries, from either canonical items or the Web's presentation adapter. */
@@ -121,17 +122,20 @@ export class CoreControls {
   }
   private assertCurrent(ticket: Ticket): void { if (!this.current(ticket)) throw new ClientError("SELECTION_CHANGED", "Host, Session or connection changed; refresh the current view"); }
   private session(ticket: Ticket): string { const id = ticket.selection.sessionId; if (!id) throw new ClientError("SESSION_REQUIRED", "Select a Session first"); return id; }
+  private reportError(cause: unknown): void {
+    this.publish({ error: cause instanceof Error ? cause.message : String(cause), errorCode: cause instanceof ClientError ? cause.code : undefined });
+  }
   private async action<T>(label: string, operation: (ticket: Ticket) => Promise<T>): Promise<T | undefined> {
     let ticket: Ticket;
-    try { ticket = this.ticket(); } catch (cause) { this.publish({ error: cause instanceof Error ? cause.message : String(cause) }); return; }
+    try { ticket = this.ticket(); } catch (cause) { this.reportError(cause); return; }
     if (this.state.busy) return;
-    this.publish({ busy: label, error: undefined });
+    this.publish({ busy: label, error: undefined, errorCode: undefined });
     try { const result = await operation(ticket); if (this.current(ticket)) return result; }
-    catch (cause) { if (this.current(ticket)) this.publish({ error: cause instanceof Error ? cause.message : String(cause) }); }
+    catch (cause) { if (this.current(ticket)) this.reportError(cause); }
     finally { if (this.current(ticket)) this.publish({ busy: undefined }); }
     return;
   }
-  private async write<T>(ticket: Ticket, method: string, operation: (commandId: string) => Promise<T>, commandId?: string): Promise<T> {
+  private async write<T>(ticket: Ticket, method: string, operation: (commandId: string) => Promise<T>, options: WriteOptions = {}): Promise<T> {
     this.assertCurrent(ticket);
     const key = `${ticket.selection.hostId}:${method}:${ticket.selection.sessionId ?? ""}`;
     if (this.writing.has(key)) throw new ClientError("COMMAND_PENDING", "This operation is already being submitted");
@@ -139,9 +143,18 @@ export class CoreControls {
     try {
       const commands = await this.port.store.listCommands(ticket.selection.hostId);
       this.assertCurrent(ticket);
-      const pending = commands.find((command) => command.method === method && (command.state !== "terminal" || command.outcomeUnknown) && (method === "session.createNew" || sessionFor(command) === ticket.selection.sessionId));
+      const pending = commands.find((command) => {
+        if (command.method !== method || command.state === "terminal" && !command.outcomeUnknown) return false;
+        if (method === "session.createNew") return true;
+        const sessionId = sessionFor(command);
+        if (!options.interruptTurnId) return sessionId === ticket.selection.sessionId;
+        if (sessionId !== undefined && sessionId !== ticket.selection.sessionId) return false;
+        const originalTurnId = isRecord(command.payload) ? command.payload.turnId : undefined;
+        if (typeof originalTurnId === "string") return originalTurnId === options.interruptTurnId;
+        return command.state !== "queued" || command.dispatchState !== "not_dispatched" || command.outcomeUnknown;
+      });
       if (pending) throw new ClientError("COMMAND_REVIEW_REQUIRED", `Check the original command receipt first: ${pending.commandId}`);
-      return await operation(commandId ?? this.id());
+      return await operation(options.commandId ?? this.id());
     } finally { this.writing.delete(key); }
   }
   private async refreshCurrent(ticket: Ticket): Promise<void> {
@@ -149,13 +162,31 @@ export class CoreControls {
     if (this.current(ticket)) this.acceptSnapshot(snapshot);
   }
   refresh(includeArchived = this.state.includeArchived, more = false) {
+    return this.refreshSelection({ includeArchived, more });
+  }
+  refreshResources() {
+    return this.refreshSelection();
+  }
+  private refreshSelection(catalog?: { includeArchived: boolean; more: boolean }) {
     return this.action("refresh", async (ticket) => {
       const [page, workspaces, providers, snapshot] = await Promise.all([
-        this.sessions.list({ includeArchived, ...(more && this.state.nextSessionId ? { afterSessionId: this.state.nextSessionId } : {}) }),
+        catalog ? this.sessions.list({ includeArchived: catalog.includeArchived,
+          ...(catalog.more && this.state.nextSessionId ? { afterSessionId: this.state.nextSessionId } : {}),
+        }) : undefined,
         this.sessions.listWorkspaces(), this.sessions.listProviders(),
         ticket.selection.sessionId ? this.sessions.getSnapshot({ sessionId: ticket.selection.sessionId }) : Promise.resolve(undefined),
       ]);
-      if (this.current(ticket)) { this.publish({ includeArchived, sessions: more ? [...this.state.sessions, ...page.sessions] : page.sessions, nextSessionId: page.nextSessionId, workspaces: workspaces.workspaces, providers: providers.providerInstances }); if (snapshot) this.acceptSnapshot(snapshot); }
+      if (this.current(ticket)) {
+        this.publish({
+          workspaces: workspaces.workspaces, providers: providers.providerInstances,
+          ...(catalog && page ? {
+            includeArchived: catalog.includeArchived,
+            sessions: catalog.more ? [...this.state.sessions, ...page.sessions] : page.sessions,
+            nextSessionId: page.nextSessionId,
+          } : {}),
+        });
+        if (snapshot) this.acceptSnapshot(snapshot);
+      }
       await this.refreshFlows(ticket);
     });
   }
@@ -187,12 +218,23 @@ export class CoreControls {
       this.assertCurrent(ticket); await this.refreshCurrent(ticket); await this.port.retrySynchronization();
     });
   }
-  interrupt() {
+  interrupt(shownTurnId?: string) {
     return this.action("interrupt", async (ticket) => {
+      const sessionId = this.session(ticket);
+      const targeted = this.port.supportsCapability(TURN_INTERRUPT_TARGET_CAPABILITY);
+      if (shownTurnId !== undefined && !targeted) throw new ClientError("CAPABILITY_UNSUPPORTED", "Host has not negotiated interrupting the displayed Turn");
       const shown = this.state.snapshot;
-      if (!shown?.activeTurn || shown.session.activityState === "outcome_unknown") throw new ClientError("TURN_NOT_INTERRUPTIBLE", "Refresh the active Turn before interrupting");
-      await this.write(ticket, "session.interrupt", (id) => this.sessions.interrupt({ sessionId: this.session(ticket), expectedRevision: shown.session.revision }, id));
+      const turnId = interruptibleTurnId(shown, sessionId);
+      if (shownTurnId !== undefined && shownTurnId !== turnId) throw new ClientError("INTERRUPT_TARGET_NOT_ACTIVE", "The displayed Turn is no longer interruptible");
+      if (!shown || !turnId) throw new ClientError("TURN_NOT_INTERRUPTIBLE", "Refresh the active Turn before interrupting");
+      const result = await this.write(ticket, "session.interrupt", (id) => {
+        if (targeted && interruptibleTurnId(this.state.snapshot, sessionId) !== turnId) {
+          throw new ClientError("INTERRUPT_TARGET_NOT_ACTIVE", "The displayed Turn is no longer interruptible");
+        }
+        return this.sessions.interrupt({ sessionId, expectedRevision: shown.session.revision, ...(targeted ? { turnId } : {}) }, id);
+      }, targeted ? { interruptTurnId: turnId } : {});
       this.assertCurrent(ticket); await this.refreshCurrent(ticket); await this.port.retrySynchronization();
+      return result;
     });
   }
   inspectRecovery(target?: RecoveryInspectPayload) {
@@ -269,12 +311,17 @@ export class CoreControls {
       this.assertCurrent(ticket); await this.refreshCurrent(ticket); await this.port.retrySynchronization();
     });
   }
-  inspectRevert(operationId: string) {
+  inspectRevert(operationId: string, inspectEvidence = true) {
     return this.action("inspect-revert", async (ticket) => {
       const query = { sessionId: this.session(ticket), operationId };
-      const [operation, evidence] = await Promise.all([this.checkpoints.getRevertOperation(query), this.checkpoints.inspectRevert(query)]);
+      this.publish({ revertEvidence: undefined });
+      const operation = await this.checkpoints.getRevertOperation(query);
+      this.assertCurrent(ticket);
+      this.publish({ revert: operation });
+      if (!inspectEvidence || !operation.recoveryRequired || operation.status !== "blocked") return;
+      const evidence = await this.checkpoints.inspectRevert(query);
       if (evidence.operationRevision !== operation.revision || evidence.expectedSessionRevision !== operation.sessionRevision) throw new ClientError("REVERT_EVIDENCE_STALE", "The revert operation changed during inspection; inspect it again");
-      if (this.current(ticket)) this.publish({ revert: operation, revertEvidence: evidence });
+      if (this.current(ticket)) this.publish({ revertEvidence: evidence });
     });
   }
   recoverRevert(action: "resumeVerified" | "rollbackToSafety", confirmation: boolean, shownEvidenceId?: string) {
@@ -348,7 +395,7 @@ export class CoreControls {
         throw new ClientError("COMMAND_REVIEW_REQUIRED", `The original Session receipt is still pending: ${id}`);
       }
       try {
-        const response = await this.write(ticket, "session.createNew", (stableId) => this.sessions.createNew({ workspaceId: flow.result!.worktree.workspaceId, providerInstanceId, title }, stableId), id);
+        const response = await this.write(ticket, "session.createNew", (stableId) => this.sessions.createNew({ workspaceId: flow.result!.worktree.workspaceId, providerInstanceId, title }, stableId), { commandId: id });
         this.assertCurrent(ticket);
         if (response.receipt.state !== "completed") throw new ClientError("COMMAND_REVIEW_REQUIRED", `Session creation is ${response.receipt.state}; check its original receipt: ${id}`);
         return response.session;

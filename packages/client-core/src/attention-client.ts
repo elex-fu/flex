@@ -1,14 +1,21 @@
-import { AttentionAcknowledgeRequestSchema, AttentionAcknowledgeResponseSchema, AttentionListRequestSchema, AttentionListResponseSchema, AttentionPreferencesSchema, AttentionPresenceRequestSchema, AttentionRegisterPushRequestSchema, AttentionSetPreferencesRequestSchema, AttentionSubscriptionSchema, AttentionUnregisterPushRequestSchema, type AttentionListResponse, type AttentionPreferences, type AttentionRegisterPushRequest, } from "@flyx/mvp-protocol";
+import { AttentionAcknowledgeRequestSchema, AttentionAcknowledgeResponseSchema, AttentionActionableListCapability, AttentionListRequestSchema, AttentionListResponseSchema, AttentionPreferencesSchema, AttentionPresenceRequestSchema, AttentionRegisterPushRequestSchema, AttentionSetPreferencesRequestSchema, AttentionSubscriptionSchema, AttentionUnregisterPushRequestSchema, type AttentionListResponse, type AttentionPreferences, type AttentionRegisterPushRequest, } from "@flyx/mvp-protocol";
 export interface AttentionClientOptions {
   hostId: string;
   request(method: string, payload: unknown, commandId?: string): Promise<unknown>;
+  supportsCapability?(capability: string): boolean;
 }
 /** Bind this adapter to an authenticated HostRuntime; actor IDs never enter payloads. */
 export class AttentionClient {
   constructor(private readonly options: AttentionClientOptions) { }
-  async list(value: unknown = {}): Promise<AttentionListResponse> {
+  list(value: unknown = {}): Promise<AttentionListResponse> {
+    return this.readList(value);
+  }
+  listActionable(value: unknown = {}): Promise<AttentionListResponse> {
+    return this.readList(value, this.options.supportsCapability?.(AttentionActionableListCapability) === true);
+  }
+  private async readList(value: unknown, actionableOnly = false): Promise<AttentionListResponse> {
     const input = AttentionListRequestSchema.parse(value);
-    const response = AttentionListResponseSchema.parse(await this.options.request("attention.list", input));
+    const response = AttentionListResponseSchema.parse(await this.options.request("attention.list", actionableOnly ? { ...input, actionableOnly } : input));
     if (response.items.some((item) => item.hostId !== this.options.hostId || input.sessionId && item.sessionId !== input.sessionId)) {
       throw new Error("ATTENTION_HOST_OR_SESSION_MISMATCH");
     }

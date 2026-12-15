@@ -1,7 +1,9 @@
-import { DraftStore, type ClientDraft, type ClientStore, type DraftCommandOptions, type DraftKey, type PendingCommand, type Unsubscribe } from "@flyx/client-core";
+import { DraftStore, steerTurnFromDraft, type ClientDraft, type ClientStore, type DraftCommandOptions, type DraftKey, type Unsubscribe } from "@flyx/client-core";
+import { QueueTurnRequestSchema } from "@flyx/mvp-protocol";
 
 export interface DraftCommandClient {
   readonly store: ClientStore;
+  supportsCapability(capability: string): boolean;
   commandFromDraft<T = unknown>(method: string, payload: unknown, key: DraftKey, options: DraftCommandOptions): Promise<T>;
 }
 export interface WebDraftState {
@@ -14,6 +16,11 @@ export interface WebDraftState {
 }
 type Buffer = { text: string; clientMessageId?: string | undefined; edit: number; saved?: ClientDraft; submitting?: string };
 type Selection = { key: DraftKey; client: DraftCommandClient; generation: number; buffer: Buffer };
+type QueueDraftAuthorization = { isCurrent: () => boolean; authorize: () => Promise<void> };
+type SteerDraftAuthorization = { assertCurrent: () => void; authorize: () => Promise<void> };
+type DraftSubmission = { kind: "start"; explicitSession: boolean }
+  | ({ kind: "queue" } & QueueDraftAuthorization)
+  | ({ kind: "steer"; turnId: string } & SteerDraftAuthorization);
 function keyId(key: DraftKey): string { return JSON.stringify([key.hostId, key.sessionId]); }
 function message(cause: unknown): string { return cause instanceof Error ? cause.message : "草稿存储失败"; }
 
@@ -84,7 +91,13 @@ export class WebDraftController {
     void work.finally(() => { pending.delete(work); if (pending.size === 0) this.writes.delete(id); if (this.current(selected)) this.publish(); }).catch(() => undefined);
     return work;
   }
-  async submit(explicitSession: boolean): Promise<unknown> {
+  submit(explicitSession: boolean, queue?: QueueDraftAuthorization): Promise<unknown> {
+    return this.submitDraft(queue ? { kind: "queue", ...queue } : { kind: "start", explicitSession });
+  }
+  submitSteer(turnId: string, authorization: SteerDraftAuthorization): Promise<unknown> {
+    return this.submitDraft({ kind: "steer", turnId, ...authorization });
+  }
+  private async submitDraft(action: DraftSubmission): Promise<unknown> {
     const selected = this.selection;
     if (!selected || !this.current(selected) || !selected.buffer.text.trim()) throw new Error("DRAFT_SELECTION_REQUIRED");
     const buffer = selected.buffer;
@@ -95,10 +108,12 @@ export class WebDraftController {
     this.publish({ error: "" });
     try {
       const saved = await this.save(selected, input);
-      if (!this.current(selected)) throw new Error("DRAFT_SELECTION_CHANGED");
-      return await selected.client.commandFromDraft("session.startTurn", { prompt: input.text.trim(), clientMessageId: input.clientMessageId, ...(explicitSession ? { sessionId: selected.key.sessionId } : {}) }, selected.key, {
+      if (action.kind !== "start") await action.authorize();
+      if (!this.current(selected) || action.kind === "queue" && !action.isCurrent()) throw new Error("DRAFT_SELECTION_CHANGED");
+      const inputFields = { prompt: input.text.trim(), clientMessageId: input.clientMessageId };
+      const options: DraftCommandOptions = {
         draftUpdatedAt: saved.updatedAt,
-        onPersisted: (_command: PendingCommand) => {
+        onPersisted: () => {
           // New input, another Session, or a forgotten Host cannot be cleared by this callback.
           if (this.blocked.has(selected.key.hostId)) return;
           if (buffer.edit === input.edit && buffer.text === input.text && buffer.clientMessageId === input.clientMessageId) {
@@ -106,8 +121,20 @@ export class WebDraftController {
             if (this.current(selected)) this.publish();
           }
         },
-      });
-    } catch (cause) { if (this.current(selected)) this.publish({ error: message(cause) }); throw cause; }
+      };
+      if (action.kind === "steer") {
+        return await steerTurnFromDraft(selected.client, { ...inputFields, sessionId: selected.key.sessionId, turnId: action.turnId }, selected.key, {
+          ...options,
+          assertBeforeDispatch: () => {
+            if (!this.current(selected)) throw new Error("DRAFT_SELECTION_CHANGED");
+            action.assertCurrent();
+          },
+        });
+      }
+      const payload = action.kind === "queue" ? QueueTurnRequestSchema.parse({ ...inputFields, sessionId: selected.key.sessionId })
+        : { ...inputFields, ...(action.explicitSession ? { sessionId: selected.key.sessionId } : {}) };
+      return await selected.client.commandFromDraft(action.kind === "queue" ? "session.queueTurn" : "session.startTurn", payload, selected.key, options);
+    } catch (cause) { if (action.kind !== "steer" && this.current(selected)) this.publish({ error: message(cause) }); throw cause; }
     finally { if (buffer.submitting === input.clientMessageId) delete buffer.submitting; if (this.current(selected)) this.publish(); }
   }
   /** Wait only for local draft writes, never for a remote command outcome. */

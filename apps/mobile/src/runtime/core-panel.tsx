@@ -2,7 +2,12 @@ import { useEffect, useMemo, useState } from "react";
 import { Button, StyleSheet, Text, TextInput, View } from "react-native";
 import { CoreControls, checkpointReferences } from "@flyx/client-core";
 import type { ClientState, FlyxClient, SessionReplicaState } from "@flyx/client-core";
+import { TURN_INTERRUPT_TARGET_CAPABILITY } from "@flyx/mvp-protocol";
 import type { CheckpointFileContent } from "@flyx/mvp-protocol";
+import { NativeChildTasks, type NativeChildTaskActions } from "./child-tasks";
+import { canSubmitSavedCommand, findPendingInterrupt, interruptCommandTarget } from "./receipt-review";
+import { NativeRevertProgress } from "./revert-progress";
+import { nativeInterruptTarget } from "./session";
 
 function fileText(value: CheckpointFileContent): string {
   if (value.kind === "text") return value.text;
@@ -11,7 +16,10 @@ function fileText(value: CheckpointFileContent): string {
   return `${value.binary ? "Binary" : "Large file"} · ${value.contentRef.bytes} bytes`;
 }
 /** Observes the existing native runtime; mounting and backgrounding do not create or stop a Provider. */
-export function NativeCorePanel({ client, connection, replica, scopes }: { client: FlyxClient; connection: ClientState; replica?: SessionReplicaState | undefined; scopes: string[] }) {
+export function NativeCorePanel({ client, connection, replica, scopes, openSession, childActions }: {
+  client: FlyxClient; connection: ClientState; replica?: SessionReplicaState | undefined; scopes: string[];
+  openSession(sessionId: string): Promise<void>; childActions: NativeChildTaskActions;
+}) {
   const controls = useMemo(() => new CoreControls(client), [client]);
   const [observed, setObserved] = useState(() => ({ controls, state: controls.getState() }));
   const selection = observed.state.selection;
@@ -23,12 +31,22 @@ export function NativeCorePanel({ client, connection, replica, scopes }: { clien
   const references = checkpointReferences(replica?.items ?? [], replica?.sessionId ?? "");
   const turns = references.filter((checkpoint) => checkpoint.phase === "after" && checkpoint.turnId && checkpoint.attemptId);
   const recovery = state.recovery;
+  const activeTurn = state.snapshot?.activeTurn;
+  const hostId = connection.profile?.hostId;
+  const interruptTarget = client.supportsCapability(TURN_INTERRUPT_TARGET_CAPABILITY) ? nativeInterruptTarget(connection, replica) : undefined;
+  const pendingInterrupt = hostId && activeTurn ? findPendingInterrupt(childActions.commands, { hostId, sessionId: activeTurn.sessionId, turnId: activeTurn.id }) : undefined;
+  const canInterrupt = Boolean(interruptTarget && activeTurn?.id === interruptTarget.turnId && writable && !childActions.disabled);
+  const canSubmitSavedInterrupt = interruptTarget && pendingInterrupt && canSubmitSavedCommand(pendingInterrupt)
+    && interruptCommandTarget(pendingInterrupt)?.turnId === interruptTarget?.turnId;
+  const interruptStillCurrent = () => interruptTarget && canInterrupt && childActions.isSelected() && client.replica.isCurrent(interruptTarget)
+    && client.supportsCapability(TURN_INTERRUPT_TARGET_CAPABILITY)
+    && nativeInterruptTarget(client.getState(), client.replica.getState())?.turnId === interruptTarget.turnId;
   useEffect(() => controls.observe((state) => setObserved({ controls, state })), [controls]);
   useEffect(() => {
     const hostId = connection.profile?.hostId;
     controls.select(hostId ? { hostId, sessionId: replica?.sessionId, transportGeneration: connection.transportGeneration, replicaGeneration: replica?.replicaGeneration ?? 0 } : undefined);
     setSelectionError("");
-    if (hostId && online && connection.sync === "synced" && controls.supports("sessions")) void controls.refresh();
+    if (hostId && online && connection.sync === "synced" && controls.supports("sessions")) void controls.refreshResources();
   }, [controls, connection.profile?.hostId, connection.transportGeneration, connection.sync, online, replica?.sessionId, replica?.replicaGeneration]);
   useEffect(() => { if (replica?.sync === "synced" && !replica.stale && replica.interactionsAuthoritative) controls.acceptSnapshot(replica.snapshot); }, [controls, replica]);
   useEffect(() => {
@@ -36,14 +54,13 @@ export function NativeCorePanel({ client, connection, replica, scopes }: { clien
     setProviderId((value) => state.providers.some((provider) => provider.providerInstanceId === value) ? value : state.providers[0]?.providerInstanceId ?? "");
   }, [state.workspaces, state.providers]);
   useEffect(() => setAcknowledged(false), [recovery?.evidenceId]);
-  const chooseSession = async (id: string) => { const generation = connection.transportGeneration; try { await client.selectSession(id); } catch (cause) { if (client.getState().transportGeneration === generation) setSelectionError(cause instanceof Error ? cause.message : "Session selection failed"); } };
+  const chooseSession = async (id: string) => { const generation = connection.transportGeneration; try { await openSession(id); } catch (cause) { if (client.getState().transportGeneration === generation) setSelectionError(cause instanceof Error ? cause.message : "Session selection failed"); } };
   const create = async () => { const created = await controls.createSession(workspaceId, providerId, title.trim() || "Mobile session"); if (created) await chooseSession(created.sessionId); };
   return <View style={styles.group}>
-    <View style={styles.card}><Text style={styles.title}>Sessions and registered workspaces</Text>
+    <NativeChildTasks client={client} connection={connection} replica={replica} scopes={scopes} workspaces={state.workspaces} openSession={openSession} {...childActions} />
+    <View style={styles.card}><Text style={styles.title}>Create a session</Text>
       {!controls.supports("sessions") ? <Text>This Host does not support the Session catalog. Upgrade the Host to create and select sessions.</Text> : <>
-        <Button title="Refresh sessions and resources" disabled={!online || busy} onPress={() => void controls.refresh()} />
-        {state.sessions.map((session) => <Button key={session.sessionId} title={`${session.sessionId === replica?.sessionId ? "✓ " : ""}${session.title || "Untitled session"} · ${session.provider} · ${session.activityState}`} disabled={!online || busy} onPress={() => void chooseSession(session.sessionId)} />)}
-        {state.nextSessionId && <Button title="More sessions" disabled={!online || busy} onPress={() => void controls.refresh(false, true)} />}
+        <Button title="Refresh resources" disabled={!online || busy} onPress={() => void controls.refreshResources()} />
         <Text>Choose an existing workspace</Text>{state.workspaces.map((workspace) => <Button key={workspace.workspaceId} title={`${workspaceId === workspace.workspaceId ? "✓ " : ""}${workspace.label} · ${workspace.kind} · ${workspace.state}`} disabled={busy} onPress={() => setWorkspaceId(workspace.workspaceId)} />)}
         <Text>Provider for a new session</Text>{state.providers.map((provider) => <Button key={provider.providerInstanceId} title={`${providerId === provider.providerInstanceId ? "✓ " : ""}${provider.provider} · ${provider.verification.state}`} disabled={busy} onPress={() => setProviderId(provider.providerInstanceId)} />)}
         <TextInput style={styles.input} value={title} maxLength={256} onChangeText={setTitle} placeholder="New session name" />
@@ -54,7 +71,19 @@ export function NativeCorePanel({ client, connection, replica, scopes }: { clien
       </>}
     </View>
     {replica?.sessionId && <View style={styles.card}><Text style={styles.title}>Recovery</Text><Text>{online && connection.sync === "synced" ? "Authoritative session" : "Last verified session (offline or syncing)"}: {state.snapshot?.session.activityState ?? "Refresh required"}</Text>
-      <Button title="Interrupt active Turn" disabled={!writable || !state.snapshot?.activeTurn || state.snapshot.session.activityState === "outcome_unknown"} onPress={() => void controls.interrupt()} />
+      {interruptTarget && <>
+        <Text selectable>Turn {interruptTarget.turnId}</Text>
+        <Button title="Interrupt active Turn" testID="interrupt-current-turn" disabled={!canInterrupt || !!pendingInterrupt} onPress={() => void childActions.run(async () => {
+          if (interruptStillCurrent()) await controls.interrupt(interruptTarget.turnId);
+        })} />
+      </>}
+      {pendingInterrupt && activeTurn && (canSubmitSavedInterrupt
+        ? <Button title="Submit saved interrupt" disabled={!canInterrupt} onPress={() => void childActions.run(async () => {
+          if (interruptStillCurrent()) await client.retryCommand(pendingInterrupt.commandId);
+        })} />
+        : <Button title="Check original interrupt receipt" disabled={!online || busy || childActions.disabled} onPress={() => void childActions.run(async () => {
+          if (childActions.isSelected()) await childActions.onCheckReceipt(pendingInterrupt.commandId, activeTurn.sessionId);
+        })} />)}
       {controls.supports("recovery") ? <>
         <Button title="Inspect original execution" disabled={!online || busy || !state.snapshot?.activeTurn} onPress={() => void controls.inspectRecovery()} />
         {recovery && <><Text>Process {recovery.processState}{recovery.processStopScope === "managed_process_group" ? " (managed group)" : ""} · workspace {recovery.workspaceState} · Provider {recovery.nativeState}{recovery.nativeOutcome ? ` · ${recovery.nativeOutcome}` : ""}</Text><Text>Evidence expires {new Date(recovery.expiresAt).toLocaleString()}</Text>
@@ -75,6 +104,7 @@ export function NativeCorePanel({ client, connection, replica, scopes }: { clien
         {state.file && <><Text style={styles.title}>{state.file.file.path}</Text><Text selectable>{state.fileContents?.patch ?? fileText(state.file.patch)}</Text>{state.file.patch.kind === "contentRef" && state.fileContents?.patch === undefined && <Button title="Read verified full Diff" disabled={!online || busy} onPress={() => void controls.readFileContent("patch")} />}</>}
       </>}
     </View>}
+    <NativeRevertProgress api={controls.checkpoints} client={client} connection={connection} replica={replica} scopes={scopes} isSelected={childActions.isSelected} />
     {state.busy && <Text accessibilityRole="text">Checking Host: {state.busy}</Text>}{state.error && <Text accessibilityRole="alert" style={styles.error}>{state.error}</Text>}{selectionError && <Text accessibilityRole="alert" style={styles.error}>{selectionError}</Text>}
   </View>;
 }

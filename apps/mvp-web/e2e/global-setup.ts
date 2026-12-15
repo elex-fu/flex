@@ -1,9 +1,10 @@
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { FullConfig } from "@playwright/test";
+import { waitForHostReady } from "./host-control.js";
 
 const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const repoRoot = resolve(webRoot, "../..");
@@ -30,70 +31,44 @@ function prepareFixtureWorkspace(): string | undefined {
   return temporary;
 }
 
-function startDeterministicHost(e2eRoot: string): { child: ChildProcess } {
-  const child = spawn(
-    "pnpm",
-    ["--filter", "@flyx/mvp-host", "exec", "tsx", "src/test-support/e2e-main.ts"],
-    {
-      cwd: repoRoot,
-      env: { ...process.env, FLYX_WEB_ROOT: distRoot, FLYX_E2E_ROOT: e2eRoot },
-      stdio: ["ignore", "pipe", "pipe"],
-    },
-  );
-  let buffered = "";
-  child.stdout!.setEncoding("utf8");
-  child.on("exit", (code, signal) => {
-    if (!process.env.FLYX_E2E_BASE_URL) {
-      throw new Error(`deterministic Host exited before becoming ready (code=${code} signal=${signal}): ${buffered}`);
-    }
-  });
-  return { child };
-}
-
-function waitForHostReady(child: ChildProcess): Promise<{ baseUrl: string; token: string; tokens: string[]; pid?: number }> {
-  return new Promise((resolvePromise, rejectPromise) => {
-    let buffered = "";
-    const timeout = setTimeout(() => {
-      rejectPromise(new Error(`deterministic Host did not report readiness in 30s; stdout: ${buffered}`));
-    }, 30_000);
-    const onData = (chunk: string): void => {
-      buffered += chunk;
-      const match = /^FLYX_E2E_HOST_READY base=(\S+) token=(\S+)(?: tokens=([\S]+))?(?: pid=(\d+))?\s*$/m.exec(buffered);
-      if (match) {
-        clearTimeout(timeout);
-        child.stdout!.off("data", onData);
-        const tokens = match[3] ? match[3].split(",") : [match[2]!];
-        resolvePromise({ baseUrl: match[1]!, token: match[2]!, tokens, ...(match[4] ? { pid: Number(match[4]) } : {}) });
-      }
-    };
-    child.stdout!.on("data", onData);
-    child.stderr!.setEncoding("utf8");
-    child.stderr!.on("data", (chunk: string) => { process.stderr.write(`[e2e-host] ${chunk}`); });
-  });
-}
-
 export default async function globalSetup(_config: FullConfig): Promise<() => Promise<void>> {
   buildWeb();
   const fixtureTemporary = prepareFixtureWorkspace();
   const e2eRoot = mkdtempSync(resolve(tmpdir(),"flyx-browser-host-"));
-  const { child } = startDeterministicHost(e2eRoot);
-  const { baseUrl, token, tokens, pid } = await waitForHostReady(child);
+  const hostCommand = {
+    command: process.execPath,
+    args: ["--import", "tsx", "src/test-support/e2e-main.ts"],
+    cwd: resolve(repoRoot, "apps/mvp-host"),
+    env: { FLYX_WEB_ROOT: distRoot, FLYX_E2E_ROOT: e2eRoot, FLYX_WORKSPACE: process.env.FLYX_WORKSPACE! },
+  };
+  const child = spawn(hostCommand.command, hostCommand.args, {
+    cwd: hostCommand.cwd,
+    env: { ...process.env, ...hostCommand.env },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const cleanup = async () => {
+    if (child.pid && child.exitCode === null && child.signalCode === null) {
+      await new Promise<void>((done) => {
+        const timeout = setTimeout(() => { child.kill("SIGKILL"); done(); }, 10_000);
+        child.once("exit", () => { clearTimeout(timeout); done(); });
+        child.kill("SIGTERM");
+      });
+    }
+    rmSync(e2eRoot, { recursive: true, force: true });
+    if (fixtureTemporary) rmSync(fixtureTemporary, { recursive: true, force: true });
+  };
+  const { baseUrl, token, tokens, pid } = await waitForHostReady(child).catch(async (error) => {
+    await cleanup();
+    throw error;
+  });
   // Env mutations here propagate to every test worker.
   process.env.FLYX_E2E_BASE_URL = baseUrl;
   process.env.FLYX_E2E_PAIRING_TOKEN = token;
-  process.env.FLYX_E2E_PAIRING_TOKENS = JSON.stringify(tokens);
-  // The resilience specs SIGKILL the Host process and respawn it with the
-  // exact same command line.  globalSetup and the test workers are separate
-  // processes, so the handle is passed through the environment instead of a
-  // shared module.  `pid` is the real server process printed by e2e-main
-  // (killing the pnpm wrapper would leave the server orphaned and listening).
-  process.env.FLYX_E2E_HOST_PID = pid ? String(pid) : String(child.pid ?? "");
-  process.env.FLYX_E2E_HOST_CMD = JSON.stringify({
-    command: "pnpm",
-    args: ["--filter", "@flyx/mvp-host", "exec", "tsx", "src/test-support/e2e-main.ts"],
-    cwd: repoRoot,
-    env: { FLYX_WEB_ROOT: distRoot, FLYX_E2E_ROOT: e2eRoot, FLYX_WORKSPACE: process.env.FLYX_WORKSPACE! },
-  });
+  // The QR grant can expire before a test first pairs against the shared Host.
+  process.env.FLYX_E2E_PAIRING_TOKENS = JSON.stringify(tokens.filter((grant) => grant !== token));
+  // Resilience workers restart the same process and workspace fixture.
+  process.env.FLYX_E2E_HOST_PID = String(pid);
+  process.env.FLYX_E2E_HOST_CMD = JSON.stringify(hostCommand);
   // A file-based claim counter survives worker restarts (Playwright recycles
   // the worker after a failed test, which would otherwise reset in-memory
   // token queues and hand out already-consumed tokens).
@@ -102,18 +77,5 @@ export default async function globalSetup(_config: FullConfig): Promise<() => Pr
   writeFileSync(claimFile, "");
   process.env.FLYX_E2E_CLAIM_FILE = claimFile;
 
-  return async () => {
-    if (child.exitCode === null) {
-      if (pid) { try { process.kill(pid,"SIGTERM"); } catch { /* fixture already exited */ } } else child.kill("SIGTERM");
-      await new Promise<void>((resolvePromise) => {
-        const timeout = setTimeout(() => {
-          child.kill("SIGKILL");
-          resolvePromise();
-        }, 10_000);
-        child.on("exit", () => { clearTimeout(timeout); resolvePromise(); });
-      });
-    }
-    rmSync(e2eRoot,{recursive:true,force:true});
-    if (fixtureTemporary) rmSync(fixtureTemporary, { recursive: true, force: true });
-  };
+  return cleanup;
 }

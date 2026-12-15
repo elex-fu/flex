@@ -74,8 +74,9 @@ test.describe("Flyx MVP deterministic browser E2E", () => {
   test("interrupt cancels a slow turn", async ({ page }) => {
     await pair(page);
     await sendPrompt(page, "scenario:slow");
-    await expect(page.getByRole("button", { name: "中止当前 Turn" })).toBeEnabled();
-    await page.getByRole("button", { name: "中止当前 Turn" }).click();
+    const interrupt = page.getByRole("button", { name: "中止会话执行", exact: true });
+    await expect(interrupt).toBeEnabled();
+    await interrupt.click();
     await expect(page.getByText("Turn cancelled").last()).toBeVisible({ timeout: 15_000 });
     await waitForIdle(page);
   });

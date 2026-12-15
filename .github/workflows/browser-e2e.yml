@@ -28,14 +28,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      # Copy the tracked, deliberately broken fixture into an independent Git
-      # root outside the Host database directory, which E2E startup recreates.
       RUN_REAL_CLAUDE_SPIKE: "0"
       RUN_REAL_CLAUDE_FLOW: "0"
       RUN_REAL_INTERRUPT: "0"
       RUN_REAL_CODEX_SPIKE: "0"
       RUN_REAL_CODEX_FLOW: "0"
-      FLYX_WORKSPACE: ${{ runner.temp }}/flyx-fixture-workspace
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -64,12 +61,16 @@ jobs:
         run: pnpm build
 
       - name: Prepare an isolated fixture workspace
+        env:
+          FLYX_WORKSPACE: ${{ runner.temp }}/flyx-fixture-workspace
         run: pnpm fixture:prepare "$FLYX_WORKSPACE"
 
       # global-setup builds mvp-web, spawns the deterministic Host and exports
       # FLYX_E2E_BASE_URL / FLYX_E2E_PAIRING_TOKEN for the specs. The env above
       # (FLYX_WORKSPACE) is inherited by the spawned host process.
       - name: Run browser E2E tests
+        env:
+          FLYX_WORKSPACE: ${{ runner.temp }}/flyx-fixture-workspace
         run: pnpm test:e2e
 
       # Deterministic environment: no real Claude credentials exist in these

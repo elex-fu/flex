@@ -34,6 +34,11 @@ export class TimelineReconciler {
   constructor(readonly replica: SessionReplica, private options: TimelineReconcilerOptions) {}
   private current(fence: ReplicaFence): boolean { return this.replica.isCurrent(fence) && this.options.isCurrentTransport(fence.transportGeneration); }
   private assertCurrent(fence: ReplicaFence): void { if (!this.current(fence)) throw new ClientError("STALE_REPLICA_RESPONSE", "Session selection changed while loading its view"); if (this.liveFailure) throw this.liveFailure; }
+  private async releaseSubscription(subscriptionId: string, transportGeneration: number): Promise<void> {
+    if (!this.options.isCurrentTransport(transportGeneration)) return;
+    try { await this.options.api.unsubscribeTimeline({ subscriptionId }); }
+    catch { /* The Host also releases subscriptions when their connection closes. */ }
+  }
   invalidate(): void { this.fence = undefined; this.subscriptionId = undefined; this.opening = false; this.buffer = []; this.liveFailure = undefined; this.replica.invalidate(); }
   reset(): void { this.fence = undefined; this.subscriptionId = undefined; this.opening = false; this.buffer = []; this.liveFailure = undefined; this.replica.reset(); }
 
@@ -43,24 +48,28 @@ export class TimelineReconciler {
   }
   async synchronize(sessionId: string, transportGeneration: number, tailLimit = 50): Promise<void> {
     const previousSubscription = this.subscriptionId;
+    const previousGeneration = this.fence?.transportGeneration;
     const fence = this.replica.begin(sessionId, transportGeneration);
     this.fence = fence; this.subscriptionId = undefined; this.buffer = []; this.opening = true; this.liveFailure = undefined; this.processing = Promise.resolve();
+    let unusedSubscription: string | undefined;
     try {
       if (this.options.onBegin) await this.options.onBegin(fence);
-      if (previousSubscription) await this.options.api.unsubscribeTimeline({ subscriptionId: previousSubscription }).catch(() => {});
+      if (previousSubscription && previousGeneration !== undefined) await this.releaseSubscription(previousSubscription, previousGeneration);
       this.assertCurrent(fence);
       const cursor = this.replica.cursor;
       let view: OpenViewResponse;
       try { view = await this.options.api.openView({ sessionId, tailLimit, ...(cursor ? { cursor } : {}) }); }
       catch (error) {
-        if (!(error instanceof ClientError) || !["EPOCH_MISMATCH", "CURSOR_EXPIRED"].includes(error.code) || !cursor) throw error;
+        if (!(error instanceof ClientError) || !["TIMELINE_CURSOR_EXPIRED", "EPOCH_MISMATCH", "CURSOR_EXPIRED"].includes(error.code) || !cursor) throw error;
         this.assertCurrent(fence);
         view = await this.options.api.openView({ sessionId, tailLimit });
       }
-      this.assertCurrent(fence);
       view = OpenViewResponseSchema.parse(view);
+      unusedSubscription = view.subscriptionId;
+      this.assertCurrent(fence);
       if (view.sessionId !== sessionId) throw new ClientError("INVALID_OPEN_VIEW", "Host returned a view for another session");
       this.subscriptionId = view.subscriptionId;
+      unusedSubscription = undefined;
       const complete = await this.materializeView(view, fence);
       this.assertCurrent(fence);
       this.replica.open(fence, complete);
@@ -81,7 +90,14 @@ export class TimelineReconciler {
       this.assertCurrent(fence);
       this.replica.markSynced(fence);
     } catch (error) {
-      if (this.current(fence)) { this.opening = false; this.liveFailure = error instanceof ClientError ? error : new ClientError("INVALID_TIMELINE_RESPONSE", "Host returned an invalid timeline response"); this.replica.fail(fence, this.liveFailure); }
+      if (this.current(fence)) {
+        unusedSubscription ??= this.subscriptionId;
+        this.subscriptionId = undefined;
+        this.opening = false;
+        this.liveFailure = error instanceof ClientError ? error : new ClientError("INVALID_TIMELINE_RESPONSE", "Host returned an invalid timeline response");
+        this.replica.fail(fence, this.liveFailure);
+      }
+      if (unusedSubscription) void this.releaseSubscription(unusedSubscription, transportGeneration);
       throw error;
     }
   }

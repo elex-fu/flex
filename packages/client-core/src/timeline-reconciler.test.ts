@@ -68,12 +68,37 @@ describe("canonical fixed-watermark reconciliation", () => {
     await started.promise; await reconciler.synchronize("session-b", 1); blocked.resolve(); await rejected;
     expect(replica.getState()).toMatchObject({ sessionId: "session-b", sync: "synced", items: [{ itemId: "b" }], sourceCursor: { sequence: 2 } });
   });
+  it("unsubscribes a late open on the same socket without touching the selected view", async () => {
+    const pending = deferred<OpenViewResponse>();
+    const active = new Set<string>();
+    const replica = new SessionReplica();
+    const api = apiWith(async ({ sessionId }) => {
+      active.add(`sub-${sessionId}`);
+      return sessionId === "session-a" ? pending.promise : view(3, [], sessionId);
+    }, { unsubscribeTimeline: async ({ subscriptionId }) => ({ removed: active.delete(subscriptionId) }) });
+    const reconciler = new TimelineReconciler(replica, { api, isCurrentTransport: (generation) => generation === 1 });
+    const old = expect(reconciler.synchronize("session-a", 1)).rejects.toMatchObject({ code: "STALE_REPLICA_RESPONSE" });
+    await reconciler.synchronize("session-b", 1);
+    expect([...active]).toEqual(["sub-session-a", "sub-session-b"]);
+    pending.resolve(view(2));
+    await old;
+    expect([...active]).toEqual(["sub-session-b"]);
+
+    reconciler.receive(live(page(3, 4), "session-b"), 1);
+    await reconciler.whenIdle();
+    expect(replica.getState()).toMatchObject({ sessionId: "session-b", sync: "synced", sourceCursor: { sequence: 4 } });
+  });
   it("fences a late same-session open response after transport generation changes", async () => {
     const oldResponse = deferred<OpenViewResponse>(); const replica = new SessionReplica(); let generation = 1; let calls = 0;
-    const reconciler = new TimelineReconciler(replica, { api: apiWith(async () => ++calls === 1 ? oldResponse.promise : view(3, [item("new", 3)])), isCurrentTransport: (value) => generation === value });
+    const unsubscribed: string[] = [];
+    const api = apiWith(async () => ++calls === 1 ? oldResponse.promise : view(3, [item("new", 3)]), {
+      unsubscribeTimeline: async ({ subscriptionId }) => { unsubscribed.push(subscriptionId); return {}; },
+    });
+    const reconciler = new TimelineReconciler(replica, { api, isCurrentTransport: (value) => generation === value });
     const old = reconciler.synchronize("session-a", 1); const rejected = expect(old).rejects.toMatchObject({ code: "STALE_REPLICA_RESPONSE" });
     generation = 2; await reconciler.synchronize("session-a", 2); oldResponse.resolve(view(2, [item("old", 2)])); await rejected;
     expect(replica.getState().items.map((entry) => entry.itemId)).toEqual(["new"]);
+    expect(unsubscribed).toEqual([]);
   });
   it("ignores raw duplicates and old subscriptions, applies no-item live batches, and stops on epoch/gap errors", async () => {
     const replica = new SessionReplica(); const reconciler = new TimelineReconciler(replica, { api: apiWith(async () => view(5, [item("item", 1)])), isCurrentTransport: (value) => value === 1 });
@@ -86,9 +111,9 @@ describe("canonical fixed-watermark reconciliation", () => {
     reconciler.receive(live(page(6, 7, [], "epoch-new")), 1); await reconciler.whenIdle();
     expect(replica.getState()).toMatchObject({ sync: "resync_required", sourceCursor: { sequence: 6 }, interactionsAuthoritative: false });
   });
-  it("reopens cold after epoch invalidation and never repeats the openView subscription", async () => {
+  it.each(["TIMELINE_CURSOR_EXPIRED", "EPOCH_MISMATCH"])("reopens cold after %s and releases the old subscription", async (code) => {
     const replica = new SessionReplica(); let calls = 0; const cursors: unknown[] = []; let unsubscribed = 0;
-    const api = apiWith(async (request) => { cursors.push(request.cursor); if (++calls === 1) return view(5, [item("old", 1)]); if (request.cursor) throw new ClientError("EPOCH_MISMATCH", "retired"); return view(2, [item("new", 1)], "session-a", "epoch-new"); }, { unsubscribeTimeline: async () => { unsubscribed++; return {}; } });
+    const api = apiWith(async (request) => { cursors.push(request.cursor); if (++calls === 1) return view(5, [item("old", 1)]); if (request.cursor) throw new ClientError(code, "retired"); return view(2, [item("new", 1)], "session-a", "epoch-new"); }, { unsubscribeTimeline: async () => { unsubscribed++; return {}; } });
     const reconciler = new TimelineReconciler(replica, { api, isCurrentTransport: () => true }); await reconciler.synchronize("session-a", 1); await reconciler.synchronize("session-a", 1);
     expect(cursors).toEqual([undefined, { epoch: "epoch-a", sequence: 5 }, undefined]); expect(unsubscribed).toBe(1); expect(replica.cursor).toEqual({ epoch: "epoch-new", sequence: 2 });
   });

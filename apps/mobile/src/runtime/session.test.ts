@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { ClientError } from "@flyx/client-core";
-import type { DraftCommandOptions, DraftKey } from "@flyx/client-core";
-import { SESSION_CATALOG_CAPABILITY, type SessionSummaryV2 } from "@flyx/mvp-protocol";
-import { nativeSessionClient, readSessionSnapshot, sendTaskFromDraft, sessionCanCompose, sessionIsIdle } from "./session";
+import type { ClientState, DraftCommandOptions, DraftKey, SessionReplicaState } from "@flyx/client-core";
+import { SESSION_CATALOG_CAPABILITY, type ProjectedItem, type SessionSummaryV2 } from "@flyx/mvp-protocol";
+import { nativeChildTaskSelection, nativeInterruptTarget, nativeOriginalTurnAnchors, nativeSessionClient, nativeSteerTarget, readSessionSnapshot, sendTaskFromDraft, sessionCanCompose, sessionIsIdle } from "./session";
 
 const summary = (sessionId = "session-a", activityState: SessionSummaryV2["activityState"] = "idle"): SessionSummaryV2 => ({
   sessionId, workspaceId: "workspace-a", providerInstanceId: "provider-a", provider: "claude", title: "A", status: "active", activityState,
@@ -25,6 +25,94 @@ function port(enabled = true) {
 }
 const key = { hostId: "host-a", sessionId: "session-a" };
 const input = { sessionId: "session-a", prompt: "Task", clientMessageId: "message-a" };
+
+it("selects a steer target only from the current synced Host connection and canonical running Turn", () => {
+  const connection: ClientState = { connection: "online", profile: { hostId: "host-a", label: "A", fingerprint: "fingerprint", hostPublicKey: "key", signingPublicKey: "key", endpoints: [] }, sync: "synced", transportGeneration: 3, pairingRequired: false };
+  const activeTurn = { id: "turn-a", sessionId: "session-a", commandId: "command-a", status: "running", prompt: "Task", steerAvailable: true };
+  const view = { ...snapshot("session-a", "running"), activeTurn };
+  const replica: SessionReplicaState = {
+    sessionId: "session-a", replicaGeneration: 6, transportGeneration: 3, mode: "canonical", sync: "synced", stale: false,
+    interactionsAuthoritative: true, items: [], loadedWindow: { hasOlder: false }, snapshot: view,
+  };
+  expect(nativeSteerTarget(connection, replica)).toEqual({ hostId: "host-a", sessionId: "session-a", turnId: "turn-a", transportGeneration: 3, replicaGeneration: 6 });
+  expect(nativeSteerTarget({ ...connection, transportGeneration: 4 }, replica)).toBeUndefined();
+  expect(nativeSteerTarget({ ...connection, pairingRequired: true }, replica)).toBeUndefined();
+  expect(nativeSteerTarget(connection, { ...replica, sessionId: "session-b" })).toBeUndefined();
+  expect(nativeSteerTarget(connection, { ...replica, mode: "legacy" })).toBeUndefined();
+  expect(nativeSteerTarget(connection, { ...replica, stale: true })).toBeUndefined();
+  expect(nativeSteerTarget(connection, { ...replica, interactionsAuthoritative: false })).toBeUndefined();
+  for (const patch of [{ steerAvailable: false }, { steerAvailable: undefined }, { sessionId: "session-b" }, { status: "completed" }]) {
+    expect(nativeSteerTarget(connection, { ...replica, snapshot: { ...view, activeTurn: { ...activeTurn, ...patch } } })).toBeUndefined();
+  }
+  expect(nativeSteerTarget(connection, { ...replica, snapshot: { ...view, session: { ...view.session, residency: "blocked" } } })).toBeUndefined();
+});
+
+it("only offers the displayed active Turn for interrupt on the current authoritative mobile Session", () => {
+  const connection: ClientState = { connection: "online", profile: { hostId: "host-a", label: "A", fingerprint: "fingerprint", hostPublicKey: "key", signingPublicKey: "key", endpoints: [] }, sync: "synced", transportGeneration: 3, pairingRequired: false };
+  const activeTurn = { id: "original-turn", sessionId: "session-a", commandId: "command-a", status: "running", prompt: "Task" };
+  const view = { ...snapshot("session-a", "running"), activeTurn };
+  const replica: SessionReplicaState = { sessionId: "session-a", replicaGeneration: 6, transportGeneration: 3, mode: "canonical", sync: "synced", stale: false,
+    interactionsAuthoritative: true, items: [], loadedWindow: { hasOlder: false }, snapshot: view };
+  const target = { hostId: "host-a", sessionId: "session-a", turnId: "original-turn", transportGeneration: 3, replicaGeneration: 6 };
+  expect(nativeInterruptTarget(connection, replica)).toEqual(target);
+  expect(nativeInterruptTarget(connection, { ...replica, snapshot: { ...view, activeTurn: { ...activeTurn, status: "queued" } } })).toEqual(target);
+  expect(nativeInterruptTarget(connection, { ...replica, snapshot: { ...snapshot("session-a", "waiting_approval"), activeTurn: { ...activeTurn, status: "waiting_approval" } } })).toEqual(target);
+  for (const status of ["interrupting", "outcome_unknown", "completed", "failed", "cancelled"]) {
+    expect(nativeInterruptTarget(connection, { ...replica, snapshot: { ...view, activeTurn: { ...activeTurn, status } } })).toBeUndefined();
+  }
+  expect(nativeInterruptTarget({ ...connection, transportGeneration: 4 }, replica)).toBeUndefined();
+  expect(nativeInterruptTarget({ ...connection, sync: "catching_up" }, replica)).toBeUndefined();
+  expect(nativeInterruptTarget(connection, { ...replica, stale: true })).toBeUndefined();
+  expect(nativeInterruptTarget(connection, { ...replica, sessionId: "session-b" })).toBeUndefined();
+  expect(nativeInterruptTarget(connection, { ...replica, snapshot: { ...view, activeTurn: { ...activeTurn, sessionId: "session-b" } } })).toBeUndefined();
+  expect(nativeInterruptTarget(connection, { ...replica, snapshot: { ...view, session: { ...view.session, status: "archived" } } })).toBeUndefined();
+  expect(nativeInterruptTarget(connection, { ...replica, snapshot: { ...view, session: { ...view.session, residency: "blocked" } } })).toBeUndefined();
+});
+
+it("binds child task choices to the original running or completed turn in the authoritative session", () => {
+  const connection: ClientState = { connection: "online", profile: { hostId: "host-a", label: "A", fingerprint: "fingerprint", hostPublicKey: "key", signingPublicKey: "key", endpoints: [] }, sync: "synced", transportGeneration: 3, pairingRequired: false };
+  const item = (itemId: string, kind: ProjectedItem["kind"], status: string, turnId: string, text?: string): ProjectedItem => ({
+    itemId, kind, status, sessionId: "session-a", revision: 1, displaySequence: 1, updatedAt: "now", content: { inline: { turnId, text } },
+  });
+  const original = "initial-turn", active = "current-turn", earlier = "earlier-turn";
+  const view = { ...snapshot("session-a", "running"), activeTurn: { id: active, sessionId: "session-a", commandId: "cmd", status: "running", prompt: "Current task" } };
+  const replica: SessionReplicaState = {
+    sessionId: "session-a", replicaGeneration: 6, transportGeneration: 3, mode: "canonical", sync: "synced", stale: false,
+    interactionsAuthoritative: true, loadedWindow: { hasOlder: false }, snapshot: view,
+    items: [item(`result-${earlier}`, "system", "completed", earlier), item(`user-${original}`, "user_message", "completed", original, "Original task"),
+      item(`result-${original}`, "system", "completed", original), item("user-steer-another", "user_message", "completed", "unproven-turn", "Steer"),
+      { ...item("user-foreign", "user_message", "completed", "foreign", "Foreign"), sessionId: "session-b" }],
+  };
+  const all = nativeChildTaskSelection(connection, replica);
+  expect(all).toMatchObject({ hostId: "host-a", sessionId: "session-a", workspaceId: "workspace-a", writable: true });
+  expect(all?.parents).toEqual([{ turnId: active, label: "Current task" }, { turnId: original, label: "Original task" }, { turnId: earlier }]);
+  expect(nativeChildTaskSelection(connection, { ...replica, snapshot: snapshot() })?.parents[0]?.turnId).toBe(original);
+  expect(nativeChildTaskSelection(connection, { ...replica, snapshot: { ...view, session: { ...view.session, status: "archived" } } })?.writable).toBe(false);
+  expect(nativeChildTaskSelection(connection, { ...replica, snapshot: { ...view, activeTurn: { ...view.activeTurn, sessionId: "session-b" } } })).toBeUndefined();
+  expect(nativeChildTaskSelection(connection, { ...replica, stale: true })).toBeUndefined();
+  expect(nativeChildTaskSelection(connection, { ...replica, transportGeneration: 2 })).toBeUndefined();
+  expect(nativeChildTaskSelection({ ...connection, connection: "connecting" }, replica)).toBeUndefined();
+});
+
+it("offers an exact original Turn anchor only inside the loaded, authoritative host/session/generation", () => {
+  const connection: ClientState = { connection: "online", profile: { hostId: "host-a", label: "A", fingerprint: "fingerprint", hostPublicKey: "key", signingPublicKey: "key", endpoints: [] }, sync: "synced", transportGeneration: 3, pairingRequired: false };
+  const original: ProjectedItem = { itemId: "user-queued-turn", kind: "user_message", status: "completed", sessionId: "session-a",
+    revision: 1, displaySequence: 1, updatedAt: "now", content: { inline: { turnId: "queued-turn", text: "Run the queued task" } } };
+  const result: ProjectedItem = { ...original, itemId: "result-queued-turn", kind: "system" };
+  const reply: ProjectedItem = { ...original, itemId: "assistant-queued-turn", kind: "assistant_message" };
+  const steer: ProjectedItem = { ...original, itemId: "user-steer-later", content: { inline: { turnId: "later", text: "Steer later" } } };
+  const replica: SessionReplicaState = {
+    sessionId: "session-a", replicaGeneration: 6, transportGeneration: 3, mode: "canonical", sync: "synced", stale: false,
+    interactionsAuthoritative: true, loadedWindow: { hasOlder: true }, snapshot: snapshot(), items: [original, result, reply, steer],
+  };
+  const anchors = nativeOriginalTurnAnchors(connection, replica);
+  expect(anchors).toEqual({ hostId: "host-a", sessionId: "session-a", transportGeneration: 3, replicaGeneration: 6, anchors: new Map([["queued-turn", original.itemId]]) });
+  expect(nativeOriginalTurnAnchors(connection, { ...replica, items: [result] })?.anchors.get("queued-turn")).toBe(result.itemId);
+  expect(nativeOriginalTurnAnchors(connection, { ...replica, items: [reply, steer, { ...original, sessionId: "session-b" }] })?.anchors.size).toBe(0);
+  expect(nativeOriginalTurnAnchors(connection, { ...replica, stale: true })).toBeUndefined();
+  expect(nativeOriginalTurnAnchors(connection, { ...replica, transportGeneration: 4 })).toBeUndefined();
+  expect(nativeOriginalTurnAnchors(connection, { ...replica, sessionId: "session-b" })).toBeUndefined();
+});
 
 describe("native authoritative session selection", () => {
   it("accepts the full canonical DTO and the explicit legacy facade", () => {

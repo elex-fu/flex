@@ -104,7 +104,7 @@ test.describe("core panels without a Provider or Git backend", () => {
       await expect(recovery.getByRole("button", { name: "检查原执行", exact: true })).toBeDisabled();
       await expect(recovery).toContainText("当前快照没有待核对的原 Turn");
       // Refreshing the authoritative snapshot must not conjure a recoverable Turn.
-      await catalog.getByRole("button", { name: "刷新目录与状态", exact: true }).click();
+      await catalog.getByRole("button", { name: "刷新资源与状态", exact: true }).click();
       await expect(recovery.getByRole("button", { name: "检查原执行", exact: true })).toBeDisabled();
       await expect(recovery).toContainText("当前快照没有待核对的原 Turn");
       const commands = await storedCommands(page);

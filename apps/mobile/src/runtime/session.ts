@@ -1,6 +1,7 @@
-import { ClientError, SessionClient } from "@flyx/client-core";
-import type { DraftCommandOptions, DraftKey, FlyxClient, SessionClientPort } from "@flyx/client-core";
+import { ClientError, SessionClient, interruptibleTurnId } from "@flyx/client-core";
+import type { ClientState, DraftCommandOptions, DraftKey, FlyxClient, SessionClientPort, SessionReplicaState } from "@flyx/client-core";
 import { SESSION_CATALOG_CAPABILITY, SessionSnapshotV2Schema, StartTurnV2Schema } from "@flyx/mvp-protocol";
+import type { ProjectedItem } from "@flyx/mvp-protocol";
 import { z } from "zod";
 
 const legacySnapshot = z.object({
@@ -36,6 +37,81 @@ export function sessionCanCompose(value: unknown, expectedSessionId?: string): b
     return !["blocked", "closing"].includes(String(parsed.session.residency));
   } catch { return false; }
 }
+
+function authoritativeNativeView(connection: ClientState, replica?: SessionReplicaState) {
+  const hostId = connection.profile?.hostId;
+  if (!hostId || connection.connection !== "online" || connection.sync !== "synced" || connection.pairingRequired
+    || !replica?.sessionId || replica.mode !== "canonical" || replica.sync !== "synced" || replica.stale
+    || !replica.interactionsAuthoritative || connection.transportGeneration !== replica.transportGeneration) return;
+  const snapshot = SessionSnapshotV2Schema.safeParse(replica.snapshot).data;
+  if (!snapshot || snapshot.session.sessionId !== replica.sessionId || (snapshot.activeTurn && snapshot.activeTurn.sessionId !== replica.sessionId)) return;
+  return { snapshot, hostId, sessionId: replica.sessionId,
+    transportGeneration: replica.transportGeneration, replicaGeneration: replica.replicaGeneration };
+}
+
+export function nativeSteerTarget(connection: ClientState, replica?: SessionReplicaState) {
+  const view = authoritativeNativeView(connection, replica);
+  if (!view) return;
+  const { snapshot, ...target } = view;
+  if (snapshot.session.status !== "active" || snapshot.session.residency !== "loaded" || snapshot.session.activityState !== "running"
+    || snapshot.activeTurn?.status !== "running" || snapshot.activeTurn.steerAvailable !== true) return;
+  return { ...target, turnId: snapshot.activeTurn.id };
+}
+
+export function nativeInterruptTarget(connection: ClientState, replica?: SessionReplicaState) {
+  const view = authoritativeNativeView(connection, replica);
+  if (!view) return;
+  const { snapshot, ...target } = view;
+  const session = snapshot.session;
+  if (session.status !== "active" || (session.activityState !== "running" && session.activityState !== "waiting_approval")
+    || session.residency === "blocked" || session.residency === "closing") return;
+  const turnId = interruptibleTurnId(snapshot, target.sessionId);
+  if (turnId) return { ...target, turnId };
+}
+
+const projectedParentTurn = z.object({ turnId: z.string().min(1).max(256), text: z.string().optional() });
+export type NativeChildTaskParent = { turnId: string; label?: string };
+
+function projectedOriginalTurn(item: ProjectedItem, sessionId: string) {
+  if (item.sessionId !== sessionId) return;
+  const value = projectedParentTurn.safeParse("inline" in item.content ? item.content.inline : item.metadata).data;
+  if (!value) return;
+  const { turnId, text } = value;
+  const originalRequest = item.kind === "user_message" && item.itemId === `user-${turnId}`;
+  const originalResult = (item.kind === "system" && item.itemId === `result-${turnId}` && ["completed", "cancelled"].includes(item.status))
+    || (item.kind === "error" && item.itemId === `error-${turnId}` && item.status === "failed");
+  if (originalRequest || originalResult) return { turnId, text, originalRequest };
+}
+
+export function nativeOriginalTurnAnchors(connection: ClientState, replica?: SessionReplicaState) {
+  const view = authoritativeNativeView(connection, replica);
+  if (!view || !replica) return;
+  const { snapshot: _snapshot, ...fence } = view;
+  const anchors = new Map<string, string>();
+  for (const item of replica.items) {
+    const original = projectedOriginalTurn(item, fence.sessionId);
+    if (original && (original.originalRequest || !anchors.has(original.turnId))) anchors.set(original.turnId, item.itemId);
+  }
+  return { ...fence, anchors };
+}
+
+export function nativeChildTaskSelection(connection: ClientState, replica?: SessionReplicaState) {
+  const view = authoritativeNativeView(connection, replica);
+  if (!view || !replica) return;
+  const { snapshot, ...target } = view;
+  const parents = new Map<string, NativeChildTaskParent>();
+  const active = snapshot.activeTurn;
+  if (active) parents.set(active.id, { turnId: active.id, label: active.prompt.slice(0, 80) });
+  for (const item of [...replica.items].reverse()) {
+    const value = projectedOriginalTurn(item, target.sessionId);
+    if (!value) continue;
+    const { turnId, text, originalRequest } = value;
+    const existing = parents.get(turnId);
+    if (!existing || (!existing.label && originalRequest && text)) parents.set(turnId, { turnId, ...(originalRequest && text ? { label: text.slice(0, 80) } : {}) });
+  }
+  return { ...target, workspaceId: snapshot.session.workspaceId, writable: snapshot.session.status === "active", parents: [...parents.values()] };
+}
+
 export function nativeSessionClient(client: SessionClientPort): SessionClient {
   return new SessionClient(client, { commandId: () => crypto.randomUUID() });
 }

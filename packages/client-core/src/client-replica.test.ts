@@ -1,10 +1,11 @@
-import { BOUNDED_CONTENT_CAPABILITY, computeHostFingerprint, encodeBase64Url, hostDescriptorSigningBytes, TIMELINE_PROJECTION_CAPABILITY, SESSION_CATALOG_CAPABILITY, SessionSnapshotV2Schema, RecoveryCapability } from "@flyx/mvp-protocol";
+import { BOUNDED_CONTENT_CAPABILITY, computeHostFingerprint, encodeBase64Url, hostDescriptorSigningBytes, TIMELINE_PROJECTION_CAPABILITY, SESSION_CATALOG_CAPABILITY, TURN_INTERRUPT_TARGET_CAPABILITY, SessionSnapshotV2Schema, RecoveryCapability } from "@flyx/mvp-protocol";
 import type { HostDescriptorV1, OpenViewResponse, ProjectedItem, TimelinePage } from "@flyx/mvp-protocol";
 import { describe, expect, it } from "vitest";
 import { ACCESS_RECEIPTS_CAPABILITY } from "./rpc-client.js";
 import { FlyxClient } from "./client.js";
 import { MemoryClientStore } from "./host-profile-store.js";
 import { TestTransport } from "./test-support.js";
+import { payloadHash } from "./common.js";
 import type { HostProfile } from "./types.js";
 
 function deferred() { let resolve!: () => void; const promise = new Promise<void>((yes) => { resolve = yes; }); return { promise, resolve }; }
@@ -23,14 +24,14 @@ function catalogSnapshot(headSequence: number, sessionId = "session-a") {
 }
 function catalogView(sessionId = "session-a"): OpenViewResponse { const base = view(); return { ...base, sessionId, subscriptionId: `subscription-${sessionId}`, snapshot: catalogSnapshot(4, sessionId), page: { ...base.page, items: sessionId === "session-a" ? base.page.items : [] } }; }
 function view(): OpenViewResponse { return { sessionId: "session-a", subscriptionId: "subscription-a", mode: "cold", projectorVersion: 1, watermark: { epoch: "epoch-a", sequence: 4 }, page: { epoch: "epoch-a", projectorVersion: 1, upToSequence: 4, items: [item(4, "Hello")], nextCursor: { epoch: "epoch-a", sequence: 4 }, hasOlder: false, hasNewer: false, boundaryComplete: true }, snapshot: snapshot(4), interactions: { total: 0, directoryRevision: 4, complete: true, items: [] }, catchUpComplete: true }; }
-async function fixture(options: { fail?: boolean; openGate?: Promise<void>; opened?: () => void; sessionId?: string; setupStore?: (store: MemoryClientStore, profile: HostProfile) => Promise<void>; store?: MemoryClientStore; accessReceipts?: boolean; catalog?: boolean; legacy?: boolean; respond?: (frame: Record<string, unknown>, reply: (payload: unknown) => void) => boolean } = {}) {
+async function fixture(options: { fail?: boolean; openGate?: Promise<void>; opened?: () => void; sessionId?: string; setupStore?: (store: MemoryClientStore, profile: HostProfile) => Promise<void>; store?: MemoryClientStore; accessReceipts?: boolean; catalog?: boolean; targetInterrupt?: boolean; legacy?: boolean; respond?: (frame: Record<string, unknown>, reply: (payload: unknown) => void) => boolean } = {}) {
   const { descriptor, profile } = await identity(); const store = options.store ?? new MemoryClientStore(); await store.putProfile(profile); await store.setSelectedHost(profile.hostId);
   await options.setupStore?.(store, profile);
   const methods: string[] = []; let transport!: TestTransport; let connections = 0; let fail = options.fail ?? false;
   const client = new FlyxClient({ profile, store, ...(options.sessionId ? { sessionId: options.sessionId } : {}), connectTransport: async (_endpoint, _profile, generation) => {
     connections++; transport = new TestTransport(generation, "direct", "device-a", "direct-cookie");
     transport.respond = (frame) => {
-      if (frame.type === "client.hello") { transport.emit({ type: "server.hello", hostId: descriptor.hostId, hostFingerprint: descriptor.fingerprint, protocolVersion: 2, capabilities: [...(options.legacy ? [] : [TIMELINE_PROJECTION_CAPABILITY, BOUNDED_CONTENT_CAPABILITY]), ...(options.catalog ? [SESSION_CATALOG_CAPABILITY] : []), ...(options.accessReceipts ? [ACCESS_RECEIPTS_CAPABILITY] : [])], leaseId: "lease", heartbeatIntervalMs: 15_000, maxFrameBytes: 262_144 }); return; }
+      if (frame.type === "client.hello") { transport.emit({ type: "server.hello", hostId: descriptor.hostId, hostFingerprint: descriptor.fingerprint, protocolVersion: 2, capabilities: [...(options.legacy ? [] : [TIMELINE_PROJECTION_CAPABILITY, BOUNDED_CONTENT_CAPABILITY]), ...(options.catalog ? [SESSION_CATALOG_CAPABILITY] : []), ...(options.targetInterrupt ? [TURN_INTERRUPT_TARGET_CAPABILITY] : []), ...(options.accessReceipts ? [ACCESS_RECEIPTS_CAPABILITY] : [])], leaseId: "lease", heartbeatIntervalMs: 15_000, maxFrameBytes: 262_144 }); return; }
       if (frame.type !== "request" || typeof frame.id !== "string" || typeof frame.method !== "string") return;
       methods.push(frame.method);
       const reply = (payload: unknown) => transport.emit({ type: "response", id: frame.id, ok: true, payload });
@@ -163,6 +164,41 @@ describe("FlyxClient canonical replica activation", () => {
 
 
 describe("catalog Session identity and negotiated client ports", () => {
+  it("explicitly retries a saved unsent interrupt only for the active original Turn", async () => {
+    const method = "session.interrupt";
+    const target = { sessionId: "session-a", turnId: "turn-a", expectedRevision: 4 };
+    const writes: { commandId: unknown; payload: unknown }[] = [];
+    const test = await fixture({ catalog: true, targetInterrupt: true, setupStore: async (store, profile) => {
+      const commands = [
+        { commandId: "exact-active", payload: target },
+        { commandId: "exact-ended", payload: { ...target, turnId: "turn-ended" } },
+        { commandId: "legacy-unbound", payload: { sessionId: target.sessionId } },
+      ];
+      for (const item of commands) {
+        await store.putCommand({ ...item, method, hostId: profile.hostId, payloadHash: await payloadHash(method, item.payload),
+          createdAt: "2026-12-12T00:00:00Z", state: "queued", dispatchState: "not_dispatched" });
+      }
+    }, respond: (frame, reply) => {
+      if (frame.method === "command.getReceipt") {
+        reply({ found: false, commandId: (frame.payload as { commandId: string }).commandId });
+        return true;
+      }
+      if (frame.method !== method) return false;
+      writes.push({ commandId: frame.commandId, payload: frame.payload });
+      reply({ sessionId: target.sessionId, turnId: target.turnId, status: "cancelled",
+        receipt: { commandId: frame.commandId, targetSessionId: target.sessionId, state: "completed" } });
+      return true;
+    } });
+    try {
+      await test.client.start();
+      await expect(test.client.retryCommand("exact-ended")).rejects.toMatchObject({ code: "INTERRUPT_TARGET_NOT_ACTIVE" });
+      await expect(test.client.retryCommand("legacy-unbound")).rejects.toMatchObject({ code: "INTERRUPT_TARGET_REQUIRED" });
+      expect(await test.store.getCommand("exact-ended")).toMatchObject({ dispatchState: "not_dispatched", state: "terminal" });
+      expect(writes).toEqual([]);
+      await expect(test.client.retryCommand("exact-active")).resolves.toMatchObject({ turnId: target.turnId, status: "cancelled" });
+      expect(writes).toEqual([{ commandId: "exact-active", payload: target }]);
+    } finally { test.client.stop(); }
+  });
   it("discovers V2 identity and coalesces accepted receipts across streamed revision changes", async () => {
     let terminal = false, complete!: () => void;
     const firstReceipt = deferred();

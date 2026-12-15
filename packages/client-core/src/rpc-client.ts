@@ -2,8 +2,10 @@ import {
   AttentionCapability, BOUNDED_CONTENT_CAPABILITY, RecoveryCapability, SESSION_CATALOG_CAPABILITY, INTERACTION_CAPABILITY, STRUCTURED_QUESTION_CAPABILITY, CHECKPOINT_DIFF_CAPABILITY, CHECKPOINT_REVERT_CAPABILITY, WORKTREE_CAPABILITY, ContentChunkRequestSchema, ContentChunkSchema, MAX_APPLICATION_FRAME_BYTES,
   OpenViewRequestSchema, OpenViewResponseSchema, parseApplicationFrame, TIMELINE_PROJECTION_CAPABILITY,
   TimelinePageRequestSchema, TimelinePageSchema, TimelineSubscribeRequestSchema, TimelineSubscribeResponseSchema, TimelineUnsubscribeRequestSchema, TimelineUnsubscribeResponseSchema,
+  HOST_TURN_QUEUE_CAPABILITY, HOST_TURN_QUEUE_CONTROL_CAPABILITY, HOST_CHILD_TASK_CAPABILITY, TURN_STEER_CAPABILITY, TURN_INTERRUPT_TARGET_CAPABILITY,
+  SESSION_DIRECTORY_WATCH_CAPABILITY, SESSION_DIRECTORY_DELTA_CAPABILITY, CHECKPOINT_REVERT_PROGRESS_CAPABILITY, AttentionActionableListCapability,
 } from "@flyx/mvp-protocol";
-import type { ContentChunk, ContentChunkRequest, OpenViewRequest, OpenViewResponse, ServerHelloV2, SessionEvent, TimelinePage, TimelinePageRequest, TimelineSubscribeResponse, TimelineUnsubscribeResponse } from "@flyx/mvp-protocol";
+import type { ContentChunk, ContentChunkRequest, OpenViewRequest, OpenViewResponse, ServerHelloV2, SessionDirectoryChangedFrameV2, SessionEvent, SessionSummaryV2, TimelinePage, TimelinePageRequest, TimelineSubscribeResponse, TimelineUnsubscribeResponse } from "@flyx/mvp-protocol";
 import { ClientError, isRecord, Signal } from "./common.js";
 import type { ClientTransport, Unsubscribe } from "./types.js";
 
@@ -18,6 +20,7 @@ export class RpcClient {
   private off: Unsubscribe[] = [];
   private pending = new Map<string, Pending>();
   private events = new Signal<SessionEvent>();
+  private directoryChanges = new Signal<SessionDirectoryChangedFrameV2>();
   private helloPending: Pending | undefined;
   private pongs = new Signal<string>();
   private errors = new Signal<ClientError>();
@@ -27,6 +30,12 @@ export class RpcClient {
   getNegotiatedHello(): ServerHelloV2 | undefined { return this.negotiated ? structuredClone(this.negotiated) : undefined; }
   supports(capability: string): boolean { return this.negotiated?.capabilities.includes(capability) ?? false; }
   onEvent(handler: (event: SessionEvent) => void): Unsubscribe { return this.events.subscribe(handler); }
+  onSessionDirectoryChanged(handler: (generation: number, sessions?: readonly SessionSummaryV2[]) => void): Unsubscribe {
+    return this.directoryChanges.subscribe((frame) => {
+      if (frame.sessions) handler(frame.transportGeneration, frame.sessions);
+      else handler(frame.transportGeneration);
+    });
+  }
   onPong(handler: (nonce: string) => void): Unsubscribe { return this.pongs.subscribe(handler); }
   onError(handler: (error: ClientError) => void): Unsubscribe { return this.errors.subscribe(handler); }
 
@@ -61,6 +70,9 @@ export class RpcClient {
         }
       } else if (frame.type === "event") {
         this.events.emit(frame.event as SessionEvent);
+      } else if (frame.type === "session.directory.changed" && this.supports(SESSION_DIRECTORY_WATCH_CAPABILITY)) {
+        const change = frame as SessionDirectoryChangedFrameV2;
+        if (change.sessions === undefined || this.supports(SESSION_DIRECTORY_DELTA_CAPABILITY)) this.directoryChanges.emit(change);
       } else if (frame.type === "server.hello") {
         if (this.helloPending) { clearTimeout(this.helloPending.timer); this.helloPending.resolve(frame); this.helloPending = undefined; }
       } else if (frame.type === "ping" && typeof frame.nonce === "string") {
@@ -101,7 +113,19 @@ export class RpcClient {
       const timer = setTimeout(() => { this.helloPending = undefined; reject(new ClientError("HELLO_TIMEOUT", "Host did not finish protocol negotiation")); }, 10_000);
       this.helloPending = { resolve: (value) => resolve(value as ServerHelloV2), reject, timer };
     });
-    void this.send({ type: "client.hello", hostId: profile.hostId, clientId: "flyx-web", ...(deviceId ? { deviceId } : {}), protocol: { min: 2, max: 2 }, capabilities: ["heartbeat", "transport-neutral-rpc", "durable-outbox", "timeline-watermark", TIMELINE_PROJECTION_CAPABILITY, BOUNDED_CONTENT_CAPABILITY, ACCESS_RECEIPTS_CAPABILITY, RecoveryCapability, SESSION_CATALOG_CAPABILITY, INTERACTION_CAPABILITY, STRUCTURED_QUESTION_CAPABILITY, AttentionCapability, CHECKPOINT_DIFF_CAPABILITY, CHECKPOINT_REVERT_CAPABILITY, WORKTREE_CAPABILITY, "host-execution-readiness-v1"], requiredCapabilities: [] }).catch((error: unknown) => {
+    void this.send({
+      type: "client.hello", hostId: profile.hostId, clientId: "flyx-web", ...(deviceId ? { deviceId } : {}),
+      protocol: { min: 2, max: 2 },
+      capabilities: [
+        "heartbeat", "transport-neutral-rpc", "durable-outbox", "timeline-watermark", TIMELINE_PROJECTION_CAPABILITY,
+        BOUNDED_CONTENT_CAPABILITY, ACCESS_RECEIPTS_CAPABILITY, RecoveryCapability, SESSION_CATALOG_CAPABILITY,
+        SESSION_DIRECTORY_WATCH_CAPABILITY, SESSION_DIRECTORY_DELTA_CAPABILITY, INTERACTION_CAPABILITY, STRUCTURED_QUESTION_CAPABILITY, AttentionCapability, AttentionActionableListCapability,
+        CHECKPOINT_DIFF_CAPABILITY, CHECKPOINT_REVERT_CAPABILITY, WORKTREE_CAPABILITY, "host-execution-readiness-v1",
+        "router-automation-v1", HOST_TURN_QUEUE_CAPABILITY, HOST_TURN_QUEUE_CONTROL_CAPABILITY, HOST_CHILD_TASK_CAPABILITY,
+        TURN_STEER_CAPABILITY, TURN_INTERRUPT_TARGET_CAPABILITY, CHECKPOINT_REVERT_PROGRESS_CAPABILITY,
+      ],
+      requiredCapabilities: [],
+    }).catch((error: unknown) => {
       if (this.helloPending) { clearTimeout(this.helloPending.timer); this.helloPending.reject(error); this.helloPending = undefined; }
     });
     const hello = await response;
